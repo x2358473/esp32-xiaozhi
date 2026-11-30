@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_types.h>
@@ -27,7 +28,13 @@ namespace cyberai {
 //   * Show()/Hide() must be called from the same owner (the board touch task).
 //   * The LVGL task only reads the atomic touch state and never touches I2C.
 //   * Closing the page and entering Wi-Fi config mode are reported back as request flags;
-//     the LVGL task never tears down its own widgets.
+//     the LVGL task tears down its own widgets, then the owner hands the panel back.
+//
+// Lifecycle state. Every transition is driven by the board touch task (the single owner) so a
+// second render task can never start while the previous one is still unwinding and handing the
+// panel back. CLOSED means emote owns the panel; OPENING/OPEN/CLOSING all still own the panel.
+enum class PageState { CLOSED, OPENING, OPEN, CLOSING };
+
 class LvglSettings {
 public:
     LvglSettings(esp_lcd_panel_handle_t panel, emote::EmoteDisplay* display, Backlight* backlight,
@@ -37,13 +44,25 @@ public:
     bool Initialize();
     bool Show();
     void Hide();
-    bool IsOpen() const { return open_.load(); }
+    bool IsOpen() const { return state_.load() != PageState::CLOSED; }
+    // True between Hide() and the render task finishing its hand-back. The owner must not
+    // feed touches to a page that is being torn down.
+    bool IsClosing() const { return state_.load() == PageState::CLOSING; }
+    // Called by the owner on every loop iteration. Completes a pending close (hands the panel
+    // back to emote) once the render task has stopped; a no-op in every other state.
+    void Pump();
 
     // Minutes of inactivity before the board blanks the screen; 0 means never.
     int ScreenOffMinutes() const { return screen_off_minutes_.load(); }
 
     // Touch samples pushed in by the board touch task (raw panel coordinates).
     void FeedTouch(bool pressed, int x, int y);
+
+    // Force LVGL to sample the pointer at least once between two FeedTouch calls. The render
+    // task drives lv_timer_handler(), so a press+release delivered back-to-back can be missed
+    // entirely. WaitForInputRead blocks until ReadCallback runs again (or times out).
+    uint32_t InputReadCount() const { return read_count_.load(); }
+    bool WaitForInputRead(uint32_t mark, int timeout_ms);
 
     // Decisions the page wants the owner to carry out.
     bool ConsumeCloseRequest();
@@ -104,8 +123,13 @@ private:
     TaskHandle_t task_ = nullptr;
     esp_timer_handle_t idle_timer_ = nullptr;
 
-    std::atomic<bool> open_{false};
-    std::atomic<bool> task_running_{false};
+    // Single owner state. CLOSED: emote owns the panel. OPENING/OPEN/CLOSING: the page owns it.
+    // Only the touch task writes this; the render task only reads it (to decide when to exit).
+    std::atomic<PageState> state_{PageState::CLOSED};
+    // Incremented in ReadCallback so the owner can wait for a real input sample.
+    std::atomic<uint32_t> read_count_{0};
+    // Serialises every LVGL call: the render task holds it around lv_timer_handler().
+    std::mutex lvgl_mutex_;
     std::atomic<bool> pressed_{false};
     std::atomic<bool> close_requested_{false};
     std::atomic<bool> wifi_requested_{false};

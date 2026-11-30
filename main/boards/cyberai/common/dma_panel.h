@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
 namespace cyberai {
 
@@ -49,11 +50,17 @@ private:
             return ESP_ERR_INVALID_SIZE;
         }
         const size_t bytes = width * height * sizeof(uint16_t);
+        // One shared staging buffer, so the copy and the submit have to be atomic with respect
+        // to any other renderer that might target this panel. The transfer itself is not waited
+        // on here: both callers already gate on the panel's completion callback before
+        // submitting their next region.
+        std::lock_guard<std::mutex> lock(self->mutex_);
         std::memcpy(self->buffer_, pixels, bytes);
         return esp_lcd_panel_draw_bitmap(self->target_, x_start, y_start, x_end, y_end,
                                          self->buffer_);
     }
 
+    std::mutex mutex_;
     esp_lcd_panel_handle_t target_;
     size_t capacity_;
     void* buffer_ = nullptr;

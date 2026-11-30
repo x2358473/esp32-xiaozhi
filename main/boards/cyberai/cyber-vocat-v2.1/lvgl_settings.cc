@@ -24,9 +24,18 @@ const char* TAG = "LvglSettings";
 // sit exactly on the limit, 15 leaves a margin.
 constexpr int kDrawBufLines = 15;
 constexpr int kTaskStack = 8 * 1024;
-constexpr int kTaskPriority = 2;
+constexpr int kTaskPriority = 3;
+// The touch task runs at priority 5 on core 1 and wakes every 15 ms while a finger is down, so a
+// page task left on that core only gets the gaps between its polls: a full repaint then takes over
+// a second of wall time and Hide() gave up waiting for the task to finish. Core 0 is free.
+constexpr BaseType_t kTaskCore = 0;
 constexpr int64_t kIdleCloseMs = 10000;
 constexpr int kBrightnessMin = 5;  // Never dim the screen to black.
+
+// Diagnostics for the panel hand-over: the page can report itself open while nothing at all
+// reaches the glass, and every failure used to be swallowed because only the success path logs.
+std::atomic<uint32_t> s_flush_ok{0};
+std::atomic<uint32_t> s_flush_failed{0};
 
 constexpr uint32_t kColorBg = 0x0E1116;
 constexpr uint32_t kColorText = 0xF2F4F8;
@@ -65,8 +74,10 @@ LvglSettings::LvglSettings(esp_lcd_panel_handle_t panel, emote::EmoteDisplay* di
 
 LvglSettings::~LvglSettings() {
     Hide();
-    task_running_.store(false);
-    for (int i = 0; i < 40 && task_ != nullptr; ++i) {
+    // Non-blocking Hide() only raises CLOSING; drive the hand-back to completion before the
+    // resources below are released.
+    for (int i = 0; i < 400 && state_.load() != PageState::CLOSED; ++i) {
+        Pump();
         vTaskDelay(pdMS_TO_TICKS(5));
     }
     if (idle_timer_ != nullptr) {
@@ -212,9 +223,13 @@ void LvglSettings::LoadFonts() {
 }
 
 bool LvglSettings::Show() {
-    if (!ready_ || open_.load()) {
+    // Only the CLOSED state may open. OPENING/OPEN/CLOSING all still own the panel or have a
+    // render task unwinding; starting a second task there is what produced two tasks fighting
+    // over one screen_. task_ is the belt-and-braces guard for the transition window.
+    if (!ready_ || state_.load() != PageState::CLOSED || task_ != nullptr) {
         return false;
     }
+    state_.store(PageState::OPENING);
 
     // Sample the live state now rather than in the constructor: the audio codec only exists
     // once the application has started.
@@ -229,68 +244,89 @@ bool LvglSettings::Show() {
     }
     aec_enabled_ = Application::GetInstance().GetAecMode() != kAecOff;
 
-    // Take the panel from emote first: from here on it keeps running but draws nothing.
+    // Build everything that does not touch the panel BEFORE suspending emote. Parsing the 1.2 MB
+    // CJK font and creating widgets can take a few hundred ms on a cold open; doing it while
+    // emote is still rendering means the user never sees "face frozen, page not up yet". LVGL
+    // objects are inert until lv_timer_handler runs, so no LVGL frame is drawn here.
+    {
+        std::lock_guard<std::mutex> lvgl_lock(lvgl_mutex_);
+        LoadFonts();
+        BuildUi();
+    }
+    if (screen_ == nullptr) {
+        state_.store(PageState::CLOSED);
+        return false;
+    }
+
+    // Take the panel from emote only once the page is ready to render.
     emote::SetFlushDoneHook(&LvglSettings::FlushDoneHook, this);
     emote::SetPanelSuspended(true);
 
-    LoadFonts();
-    BuildUi();
-    if (screen_ == nullptr) {
-        emote::SetPanelSuspended(false);
-        emote::SetFlushDoneHook(nullptr, nullptr);
-        return false;
-    }
-
-    open_.store(true);
-    task_running_.store(true);
-    if (xTaskCreate(&LvglSettings::TaskEntry, "lvgl_page", kTaskStack, this, kTaskPriority,
-                    &task_) != pdPASS) {
+    const uint32_t flush_mark = s_flush_ok.load();
+    if (xTaskCreatePinnedToCore(&LvglSettings::TaskEntry, "lvgl_page", kTaskStack, this,
+                               kTaskPriority, &task_, kTaskCore) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start LVGL task");
         task_ = nullptr;
-        task_running_.store(false);
-        open_.store(false);
-        lv_obj_delete(screen_);
-        screen_ = nullptr;
+        {
+            std::lock_guard<std::mutex> lvgl_lock(lvgl_mutex_);
+            lv_obj_delete(screen_);
+            screen_ = nullptr;
+        }
         emote::SetPanelSuspended(false);
         emote::SetFlushDoneHook(nullptr, nullptr);
+        state_.store(PageState::CLOSED);
         return false;
     }
 
+    state_.store(PageState::OPEN);
+    read_count_.store(0);
     RestartIdleTimer();
     // Give the task a moment to paint the first frame, so the caller returns with the page
     // already on screen instead of a black panel.
     vTaskDelay(pdMS_TO_TICKS(80));
+    if (s_flush_ok.load() == flush_mark) {
+        ESP_LOGE(TAG, "No frame reached the panel within 80 ms of opening the page");
+    }
     ESP_LOGI(TAG, "Settings page shown");
     return true;
 }
 
 void LvglSettings::Hide() {
-    if (!open_.load()) {
+    // Any non-CLOSED state owns the panel. From CLOSED there is nothing to give back.
+    if (state_.load() == PageState::CLOSED) {
         return;
     }
-    open_.store(false);
     pressed_.store(false);
     if (idle_timer_ != nullptr) {
         esp_timer_stop(idle_timer_);
     }
-
-    task_running_.store(false);
-    for (int i = 0; i < 40 && task_ != nullptr; ++i) {
-        vTaskDelay(pdMS_TO_TICKS(5));
+    // Non-blocking: tell the render task to unwind and let the owner's loop drive Pump(). Never
+    // wait here — a blocking 1 s deadline used to expire mid-frame, leaving the page marked
+    // closed with the panel still suspended, a live task and a screen nobody owned. That wedged.
+    if (state_.load() != PageState::CLOSING) {
+        state_.store(PageState::CLOSING);
+        ESP_LOGI(TAG, "Settings page closing");
     }
+}
 
-    // The LVGL task is gone, so the widgets can be destroyed from this context.
+void LvglSettings::Pump() {
+    // Complete a pending close on the owner's context. Only tear down once the render task has
+    // actually exited — task_ is cleared by TaskEntry only after its LVGL teardown is done.
+    if (state_.load() != PageState::CLOSING || task_ != nullptr) {
+        return;
+    }
+    // belt-and-braces: delete any widget the task did not (task never started case).
     if (screen_ != nullptr) {
+        std::lock_guard<std::mutex> lvgl_lock(lvgl_mutex_);
         lv_obj_delete(screen_);
         screen_ = nullptr;
     }
-
-    // Hand the panel back and let emote repaint everything over what the page left behind.
     emote::SetPanelSuspended(false);
     emote::SetFlushDoneHook(nullptr, nullptr);
     if (display_ != nullptr) {
         display_->RefreshAll();
     }
+    state_.store(PageState::CLOSED);
     ESP_LOGI(TAG, "Settings page hidden");
 }
 
@@ -338,7 +374,7 @@ void LvglSettings::FeedTouch(bool pressed, int x, int y) {
 }
 
 void LvglSettings::RestartIdleTimer() {
-    if (idle_timer_ == nullptr || !open_.load()) {
+    if (idle_timer_ == nullptr || state_.load() != PageState::OPEN) {
         return;
     }
     esp_timer_stop(idle_timer_);
@@ -347,10 +383,21 @@ void LvglSettings::RestartIdleTimer() {
 
 void LvglSettings::IdleTimerCallback(void* arg) {
     auto* self = static_cast<LvglSettings*>(arg);
-    if (self != nullptr && self->open_.load()) {
+    if (self != nullptr && self->state_.load() == PageState::OPEN) {
         self->close_requested_.store(true);
         ESP_LOGI(TAG, "Idle timeout, page asked to close itself");
     }
+}
+
+bool LvglSettings::WaitForInputRead(uint32_t mark, int timeout_ms) {
+    const int64_t deadline_ms = esp_timer_get_time() / 1000 + timeout_ms;
+    while (esp_timer_get_time() / 1000 < deadline_ms) {
+        if (read_count_.load() != mark) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    return read_count_.load() != mark;
 }
 
 void LvglSettings::TaskEntry(void* arg) {
@@ -363,9 +410,30 @@ void LvglSettings::TaskEntry(void* arg) {
 }
 
 void LvglSettings::TaskLoop() {
-    while (task_running_.load()) {
-        lv_timer_handler();
+    // Keep rendering until the owner moves us to CLOSING. There is no independent timeout: the
+    // owner only leaves CLOSING after this task has exited, so the two can never disagree.
+    while (state_.load() == PageState::OPEN || state_.load() == PageState::OPENING) {
+        const int64_t started_us = esp_timer_get_time();
+        {
+            std::lock_guard<std::mutex> lvgl_lock(lvgl_mutex_);
+            lv_timer_handler();
+        }
+        const int64_t elapsed_ms = (esp_timer_get_time() - started_us) / 1000;
+        if (elapsed_ms > 300) {
+            ESP_LOGW(TAG, "lv_timer_handler took %lld ms", static_cast<long long>(elapsed_ms));
+        }
         vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    // Destroy widgets here, on the task that owns LVGL: deleting under a running
+    // lv_timer_handler corrupts the invalidation lists and wedges the CPU. Panel hand-back
+    // (SetPanelSuspended(false) + RefreshAll) is done by the owner in Pump() after task_ is NULL.
+    {
+        std::lock_guard<std::mutex> lvgl_lock(lvgl_mutex_);
+        if (screen_ != nullptr) {
+            lv_obj_delete(screen_);
+            screen_ = nullptr;
+        }
     }
 }
 
@@ -376,16 +444,27 @@ void LvglSettings::FlushCallback(lv_display_t* disp, const lv_area_t* area, uint
         return;
     }
 
-    esp_err_t err = esp_lcd_panel_draw_bitmap(self->panel_, area->x1, area->y1, area->x2 + 1,
-                                              area->y2 + 1, px_map);
-    if (err == ESP_OK && self->flush_done_ != nullptr) {
-        // Drop a stale completion left by a previous timed-out transfer before waiting.
+    // Drop a stale completion left by a previous transfer *before* starting this one. Draining
+    // afterwards is what made every chunk wait the full timeout: the transfer can finish during
+    // draw_bitmap, and the completion was then thrown away immediately.
+    if (self->flush_done_ != nullptr) {
         while (xSemaphoreTake(self->flush_done_, 0) == pdTRUE) {
         }
-        if (xSemaphoreTake(self->flush_done_, pdMS_TO_TICKS(200)) != pdTRUE &&
-            !self->flush_timeout_logged_) {
-            ESP_LOGW(TAG, "Panel transfer did not complete in time");
-            self->flush_timeout_logged_ = true;
+    }
+
+    esp_err_t err = esp_lcd_panel_draw_bitmap(self->panel_, area->x1, area->y1, area->x2 + 1,
+                                              area->y2 + 1, px_map);
+    if (err != ESP_OK) {
+        const uint32_t failed = s_flush_failed.fetch_add(1) + 1;
+        if (failed <= 3) {
+            ESP_LOGE(TAG, "draw_bitmap failed (%s) for (%d,%d)-(%d,%d)", esp_err_to_name(err),
+                     area->x1, area->y1, area->x2 + 1, area->y2 + 1);
+        }
+    } else {
+        const uint32_t ok = s_flush_ok.fetch_add(1) + 1;
+        if (ok <= 3 || ok % 20 == 0) {
+            ESP_LOGI(TAG, "flush %u ok: (%d,%d)-(%d,%d)", static_cast<unsigned>(ok), area->x1,
+                     area->y1, area->x2 + 1, area->y2 + 1);
         }
     }
     lv_display_flush_ready(disp);
@@ -412,6 +491,9 @@ void LvglSettings::ReadCallback(lv_indev_t* indev, lv_indev_data_t* data) {
     data->point.x = static_cast<int32_t>(self->touch_x_.load());
     data->point.y = static_cast<int32_t>(self->touch_y_.load());
     data->state = self->pressed_.load() ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    // Let the owner wait for a real sample so a press+release cannot both be missed between two
+    // lv_timer_handler() runs.
+    self->read_count_.fetch_add(1);
 }
 
 void LvglSettings::BuildUi() {
@@ -530,6 +612,14 @@ void LvglSettings::BuildUi() {
     lv_label_set_text(wifi_text, "配网");
     lv_obj_center(wifi_text);
     lv_obj_add_event_cb(wifi_button_, &LvglSettings::ButtonEventCallback, LV_EVENT_CLICKED, this);
+
+    // Hint in the blank area below the buttons: tell the user how to get back home.
+    lv_obj_t* close_hint = lv_label_create(screen_);
+    lv_label_set_text(close_hint, "上滑关闭");
+    lv_obj_set_pos(close_hint, 0, height_ - 30);
+    lv_obj_set_width(close_hint, width_);
+    lv_obj_set_style_text_align(close_hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(close_hint, lv_color_hex(kColorDim), 0);
 
     RenderBrightness();
     RenderVolume();

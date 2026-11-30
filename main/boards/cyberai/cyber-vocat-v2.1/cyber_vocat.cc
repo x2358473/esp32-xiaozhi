@@ -359,12 +359,20 @@ public:
         return true;
     }
 
+    bool GaugeDisabled() const { return gauge_disabled_; }
+
     bool Update() {
+        if (gauge_disabled_) {
+            return false;
+        }
         uint16_t level, status, average, current, voltage;
         if (!ReadWord(kRegStateOfCharge, level) || !ReadWord(kRegBatteryStatus, status) ||
             !ReadWord(kRegAverageCurrent, average) || !ReadWord(kRegCurrent, current) ||
-            !ReadWord(kRegVoltage, voltage) || level > 100 || voltage < 2000 || voltage > 5000)
+            !ReadWord(kRegVoltage, voltage) || level > 100 || voltage < 2000 || voltage > 5000) {
+            HandleReadFailure();
             return false;
+        }
+        consecutive_failures_ = 0;
         ESP_ERROR_CHECK(temperature_sensor_get_celsius(temp_sensor, &tsens_value));
         std::lock_guard<std::mutex> lock(sample_mutex_);
         level_ = level;
@@ -378,8 +386,28 @@ public:
         return true;
     }
 
+    void HandleReadFailure() {
+        ++consecutive_failures_;
+        const int64_t now = esp_timer_get_time() / 1000;
+        if (now >= next_reset_ms_) {
+            next_reset_ms_ = now + 5000;
+            ResetBus("charge read failed");
+        }
+        if (consecutive_failures_ >= kMaxConsecutiveFailures) {
+            gauge_disabled_ = true;
+            ESP_LOGW(TAG,
+                     "Battery gauge disabled after %d failed reads; I2C bus left to the touch "
+                     "controller",
+                     consecutive_failures_);
+        }
+    }
+
 private:
+    static constexpr int kMaxConsecutiveFailures = 3;
     std::mutex sample_mutex_;
+    int consecutive_failures_ = 0;
+    int64_t next_reset_ms_ = 0;
+    bool gauge_disabled_ = false;
     int level_ = 0;
     int voltage_mv_ = 0;
     bool charging_ = false;
@@ -845,6 +873,7 @@ private:
         constexpr int kSwipeUpDy = 70;
         constexpr int kTapSlop = 24;
         constexpr int64_t kTapMaxMs = 700;
+        constexpr int64_t kHoldMaxMs = 5000;
         constexpr int64_t kDoubleTapMs = 380;
         constexpr int kDoubleTapSlop = 30;
 
@@ -867,6 +896,23 @@ private:
                 continue;
             }
             auto* page = self->settings_page_.get();
+            // Hide() is non-blocking: drive the hand-back here until the render task has stopped
+            // and the panel is given back to emote. Never feed touches to a page being torn down.
+            // IsOpen() is also true while CLOSING, so this check must come first.
+            if (page != nullptr && page->IsClosing()) {
+                page->Pump();
+                // The panel hand-back just completed: arm the screen-off timer now that the page
+                // is really CLOSED. Hide() is non-blocking, so the call made right after Hide()
+                // saw IsOpen()==true (CLOSING) and correctly did nothing.
+                if (!page->IsOpen()) {
+                    self->ArmScreenOffTimer();
+                }
+                // Pump() is a no-op until the render task has actually exited; yield so the
+                // spin does not starve that task (it is pinned to the other core, but the
+                // panel teardown and scheduler still need a fair run).
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
             if (page != nullptr && page->IsOpen()) {
                 // The page owns the screen: every touch is forwarded to it. The wait carries a
                 // timeout so a close request raised by the page itself (button, idle timer) is
@@ -881,14 +927,29 @@ private:
                         const int start_y = press.y;
                         int last_x = start_x;
                         int last_y = start_y;
+                        int read_failures = 0;
+                        const int64_t press_ms = esp_timer_get_time() / 1000;
+                        // Take the marks BEFORE changing the sample: a read landing between the
+                        // mark and the feed then counts as the sample we are waiting for.
+                        const uint32_t read_mark = page->InputReadCount();
                         page->FeedTouch(true, last_x, last_y);
+                        // Press and release with no lv_timer_handler() in between makes LVGL
+                        // miss the tap entirely. Wait for at least one read of the pressed state
+                        // before lifting, so buttons and sliders actually respond.
+                        page->WaitForInputRead(read_mark, 50);
 
                         // A drag only moves the contact, it does not raise new INT events, so
                         // the position is sampled here while the finger stays down.
                         while (true) {
                             vTaskDelay(pdMS_TO_TICKS(15));
                             if (!touchpad->UpdateTouchPoint()) {
-                                break;
+                                // Shared I2C occasionally stalls. A failed read is not a release:
+                                // keep the last point and give up only after a hard deadline.
+                                ++read_failures;
+                                if (esp_timer_get_time() / 1000 - press_ms > kHoldMaxMs) {
+                                    break;
+                                }
+                                continue;
                             }
                             if (touchpad->CheckTouchEvent() != Cst816s::TOUCH_HOLD) {
                                 break;
@@ -898,7 +959,15 @@ private:
                             last_y = point.y;
                             page->FeedTouch(true, last_x, last_y);
                         }
+                        if (read_failures > 0) {
+                            ESP_LOGW(TAG,
+                                     "Page gesture survived %d failed touch reads", read_failures);
+                        }
+                        const uint32_t release_mark = page->InputReadCount();
                         page->FeedTouch(false, last_x, last_y);
+                        // Likewise make sure the release is sampled before handing the panel
+                        // back, otherwise the next page open can inherit a stuck pressed state.
+                        page->WaitForInputRead(release_mark, 50);
 
                         const int dx = last_x - start_x;
                         const int adx = dx < 0 ? -dx : dx;
@@ -939,6 +1008,7 @@ private:
             const int start_y = press.y;
             int last_x = start_x;
             int last_y = start_y;
+            int read_failures = 0;
             const int64_t press_ms = esp_timer_get_time() / 1000;
 #if CONFIG_USE_EMOTE_MESSAGE_STYLE
             // Any interaction postpones the idle screen-off.
@@ -948,7 +1018,15 @@ private:
             while (true) {
                 vTaskDelay(pdMS_TO_TICKS(15));
                 if (!touchpad->UpdateTouchPoint()) {
-                    break;
+                    // A failed read is not a release. The shared I2C bus stalls for a few
+                    // hundred milliseconds now and then, and treating that as a lift-off turned
+                    // every drag into a tap and dropped the gesture outright. Keep the last known
+                    // position and only give up if the contact never reports again.
+                    ++read_failures;
+                    if (esp_timer_get_time() / 1000 - press_ms > kHoldMaxMs) {
+                        break;
+                    }
+                    continue;
                 }
                 if (touchpad->CheckTouchEvent() != Cst816s::TOUCH_HOLD) {
                     break;
@@ -956,6 +1034,9 @@ private:
                 const auto& point = touchpad->GetTouchPoint();
                 last_x = point.x;
                 last_y = point.y;
+            }
+            if (read_failures > 0) {
+                ESP_LOGW(TAG, "Gesture survived %d failed touch reads", read_failures);
             }
 
             const int64_t release_ms = esp_timer_get_time() / 1000;

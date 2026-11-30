@@ -548,7 +548,9 @@ LVGL 侧 `LvglSettings::FlushCallback` 自己调 `esp_lcd_panel_draw_bitmap`（�
 |---|---|---|
 | 页面关 | 顶部下拉（起点 `y<120`、`dy>70`、`\|dy\|>\|dx\|`） | 打开页面 |
 | 页面关 | **双击**（间隔 `≤380 ms`、两次落点 `≤30 px`） | 打断 / 开始对话 |
-| 页面关 | 单击、长按 | **无动作**（单击彻底废弃；仅 `kDeviceStateStarting` 时单击进配网） |
+| 页面关 | 单击 | **无动作**（单击彻底废弃；仅 `kDeviceStateStarting` 时进配网） |
+| 页面关 | 长按 1.5 s | 打开设置页（圆屏任意位置都能命中，比顶部下拉好按） |
+| 页面关 | 上下滑 / 左右滑 | **无动作**（2026-11-30 撤除，见 §18 开头的说明） |
 | 页面开 | 拖滑条 | 实时调亮度 / 音量 / 息屏分钟数 |
 | 页面开 | 上滑（`dy>70` 且 `\|dy\|>\|dx\|`） | 关闭页面 |
 | 页面开 | 点「AEC」「配网」 | 切 AEC / 进配网 |
@@ -673,3 +675,65 @@ AEC/配网按钮下移到 `y=282`、96×36（原先 266/38 紧贴 WiFi 那行）
 调试提醒：`serial.Serial("COM5", …)` 打开端口会拉高 DTR/RTS，本板 RTS 接 EN，**一开串口设备就复位**。
 抓运行中的日志要用 `E:\gitea\esp-flash\tail_safe.py`（`do_not_open=True` → 先置 `dtr/rts=False` 再 `open()`），
 它接上后不会复位。
+
+## 18. 全局滑动手势：音量/亮度免开页（2026-11-25，**2026-11-30 已撤除**）
+
+> **现状（2026-11-30 起）**：本节描述的「首页上下滑调音量 / 左右滑调亮度」已按用户要求**全部删除**，
+> 原因是它显著增加了触摸异常概率（每条滑动要在按住期间每 15 ms 读一次 CST816S，触摸/I2C 一旦卡住就表现为
+> "下拉打不开菜单"）。现在首页只保留：顶部下拉开页、长按 1.5 s 开页、双击打断、单击无动作；
+> 音量与亮度只能在设置页里用滑条调整。相关代码（`ShowToast`/`StepVolume`/`StepBrightness`/`CommitBrightness`、
+> `kSwipeLockPx`/`kSwipeStepPx`、`brightness_target_` 成员与采样循环里的定轴逻辑）已一并移除。
+> 本节保留为设计记录，便于日后权衡后重新启用。
+
+### 18.1 为什么在设置页之外再加手势
+
+§17.1 撤掉的是「纯手势 + 单击打断」那套；这次加的是**有行程阈值的滑动**，单击语义仍然是空的。
+原因很具体：360×360 圆屏上，顶部下拉的起点只有 `y<120` 那一条弧，单手每次都要瞄；而调音量、调亮度是最高频的两个动作，
+不该让用户走「下拉 → 找滑条 → 拖 → 上滑关闭」四步。
+
+### 18.2 手势表（页面关闭时，补充 §17.5）
+
+| 手势 | 判定 | 动作 | 反馈 |
+|---|---|---|---|
+| 上下滑 | 纵向位移先到 40 px 且 `\|dy\|>\|dx\|`，且不是顶部下拉 | 每 25 px 一步、每步 5%，上滑加 / 下滑减 | toast「音量 45」，到 0 显示「已静音」 |
+| 左右滑 | 横向位移先到 40 px 且 `\|dx\|>\|dy\|` | 每 25 px 一步、每步 5%，右滑加 / 左滑减 | toast「亮度 70」，夹在 5–100 |
+| 长按 1.5 s | 位移 ≤24 px 且持续 ≥1500 ms | 打开设置页 | 与顶部下拉等价，但圆屏任意位置都能命中 |
+
+保持不变的：顶部下拉开页、双击打断、单击无动作（仅 `kDeviceStateStarting` 进配网）、息屏任意触摸只唤醒。
+
+### 18.3 实现要点
+
+- **轴锁**：位移首次超过 40 px 才定轴，定轴后本次触摸内不再改判；顶部下拉（`dy>0` 且 `start_y<120`）不参与纵轴锁定，
+  否则一次下拉会被解释成调音量。
+- **值跟手**：不等到抬手才跳变。采样循环每 15 ms 更新，`steps = 位移 / 25`，与「已应用步数」相减后增量下发，
+  手指回退时数值同步回退。
+- **音量**走 `AudioCodec::SetOutputVolume()`（`BoxAudioCodec` 的 override 会真的写硬件）——与设置页同一个接口；
+  **亮度**走 `Backlight::SetBrightness(v, /*permanent=*/false)` 只改屏幕，**抬手才**用
+  `Settings("display", true).SetInt("brightness", v)` 落盘，一次手势只写一次 NVS（`SetOutputVolume` 内部自带落盘，
+  这是它和亮度不对称的地方）。
+- 手势一经识别就 `continue`，不再被当成单击/双击/下拉（否则调一次音量会顺手把设置页拉开）。
+- 代码位置：`main/boards/cyberai/cyber-vocat-v2.1/cyber_vocat.cc` 的 `touch_event_task`（采样循环内定轴 + 步进），
+  新增 `ShowToast` / `StepVolume` / `StepBrightness` / `CommitBrightness` 四个方法。
+
+### 18.4 实机结论与撤除（2026-11-30）
+
+产物 `E:\gitea\backups\fork-build-20261123\xiaozhi-touch.bin`（2,693,792 B，MD5 `235aac256bba2d1760ffabe3bf5c7313`）已上机跑过，
+滑动手势本身能工作，但触摸子系统随之不稳：设备出现过 `Hide()` 在触摸任务里删 LVGL 控件导致的
+watchdog（已修，见下方备注）以及**触摸彻底失效**——串口显示第 78 次触摸后再无 `TOUCH PRESS`，
+同时 `i2c.master: I2C transaction timeout` 与 `Battery read unavailable` 成对刷屏。
+
+按用户要求，**整套首页音量/亮度滑动已删除**，只留设置页里的滑条。撤除后构建：
+
+```
+xiaozhi-noswipe.bin  2,693,920 B  MD5 2f484c281497c06890d58d003936edb8
+```
+
+（`0x20000` 单烧，Hash verified。）
+
+> 备注：同一天还修掉了另一处独立缺陷——`LvglSettings::Hide()` 原先在自己线程里 `lv_obj_delete()`
+> 页面控件，而 LVGL 任务可能正在 `lv_timer_handler()` 内部，撞进失效链表后 LVGL 死循环、
+> 优先级 5 的 `touch_task` 占满 CPU1（`task_wdt` + `AFE: Ringbuffer ... full` 1340 条）。
+> 现改为「谁拥有 LVGL 谁删除」：`Hide()` 只置 `hide_requested_` 并等任务退出（1 s 超时则放弃删除），
+> `lv_timer_handler()` 与 `lv_obj_delete()` 都在 `LVGL 任务 + lvgl_mutex_` 内执行。
+> 修好后 `task_wdt` 与 AFE 堆积均为 0，但**触摸停摆仍在**（上文的 I2C 症状），那是另一个问题。
+

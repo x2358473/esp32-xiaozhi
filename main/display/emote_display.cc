@@ -96,9 +96,14 @@ static void OnFlushCallback(int x_start, int y_start, int x_end, int y_end, cons
         return;
     }
 
-    // A board page owns the panel: keep the renderer flowing, but do not draw. Reporting
-    // completion without a transfer is the same contract as the error path below.
+    // A board page owns the panel: park the render task here instead of reporting a transfer
+    // that never happened. Reporting completion in a tight loop keeps the renderer free-running
+    // (it repaints as fast as it can), which starves the page task and lets it overwrite the
+    // shared DMA staging buffer while a real transfer is still draining.
     if (s_panel_suspended.load(std::memory_order_relaxed)) {
+        while (s_panel_suspended.load(std::memory_order_relaxed)) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
         emote_notify_flush_finished(handle);
         return;
     }

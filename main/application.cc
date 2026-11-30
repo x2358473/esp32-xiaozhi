@@ -1263,6 +1263,25 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
     }
 }
 
+bool Application::PlayMediaUrl(const std::string& url) {
+    if (url.empty()) {
+        return false;
+    }
+    if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
+        ESP_LOGW(TAG, "PlayMediaUrl ignored: state=%d busy=%d", static_cast<int>(GetDeviceState()),
+                 static_cast<int>(notify_player_.IsBusy()));
+        return false;
+    }
+    StartNotification(url, {});
+    return GetDeviceState() == kDeviceStateNotifying;
+}
+
+void Application::StopMediaPlayback() {
+    if (GetDeviceState() == kDeviceStateNotifying) {
+        StopNotification();
+    }
+}
+
 void Application::StopNotification() {
     notify_player_.Stop();
     audio_service_.ResetDecoder();

@@ -120,6 +120,16 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+
+    /**
+     * Play an Ogg/Opus media stream (online story / music).
+     * Reuses the notify pipeline: HTTP pull -> ogg demux -> decode queue.
+     * Requires the device to be idle; call from the main task via Schedule().
+     * Returns false when the device is busy or the url is empty.
+     */
+    bool PlayMediaUrl(const std::string& url);
+    void StopMediaPlayback();
+    bool IsMediaPlaybackActive() const { return state_machine_.GetState() == kDeviceStateNotifying; }
     
     /**
      * Reset protocol resources (thread-safe)
