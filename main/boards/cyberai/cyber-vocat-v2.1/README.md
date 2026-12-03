@@ -122,6 +122,11 @@ idf.py flash monitor
 
 GPIO0 用于 USB 转串口自动下载电路，不作为用户按键使用。
 
+## 变更记录
+
+板级实现变更见 [CHANGELOG.md](CHANGELOG.md)；完整实机测试、分区与回退记录见
+[docs/cyber-vocat-v2.1-notes.md](../../../../docs/cyber-vocat-v2.1-notes.md)。
+
 ## 本仓库实机备注
 
 以下事实来自本仓库对实机（`SKU=cyber-vocat`，出厂固件 `2.1.0.5`）的串口测试与整片备份分析，

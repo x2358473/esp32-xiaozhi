@@ -7,6 +7,10 @@ ESP32-S3 双芯片音频板（ES8311 DAC + ES7210 ADC），**整机不接屏幕*
 - 源码：`main/boards/gezipai/{config.h, config.json, gezipai_board.cc}`
 - 基类：`DualNetworkBoard`（WiFi / ML307 4G 双通道，见 `main/boards/common/dual_network_board.h`）
 
+## 变更记录
+
+板级实现变更见 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 硬件引脚
 
 | 功能 | 引脚 |

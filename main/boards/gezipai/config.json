@@ -15,6 +15,13 @@
                 "CONFIG_USE_DEVICE_AEC=y",
                 "CONFIG_OTA_URL=\"https://xiaozhi.luobonas.cn:18002/xiaozhi/ota/\""
             ]
+        },
+        {
+            "name": "gezipai-mq",
+            "sdkconfig_append": [
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_OTA_URL=\"http://mq.luobonas.cn:18002/xiaozhi/ota/\""
+            ]
         }
     ]
 }

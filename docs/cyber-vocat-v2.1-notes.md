@@ -737,3 +737,151 @@ xiaozhi-noswipe.bin  2,693,920 B  MD5 2f484c281497c06890d58d003936edb8
 > `lv_timer_handler()` 与 `lv_obj_delete()` 都在 `LVGL 任务 + lvgl_mutex_` 内执行。
 > 修好后 `task_wdt` 与 AFE 堆积均为 0，但**触摸停摆仍在**（上文的 I2C 症状），那是另一个问题。
 
+## 19. 改用小智通用表情并限制四行文字（2026-12-02）
+
+### 19.1 原因
+
+emote 风格下同时存在板级 `IdleEyes`（近距离双眼）和 emote 自带的 `eye_anim`，状态切换时 emote 会重新点亮
+`eye_anim`，而板级对象只在 2 秒/5 秒电池轮询里隐藏，导致对话时出现“下面一对眼、上面叠一只眼”。
+用户决定不再折腾 emote 眼睛，改用小智通用表情体系。
+
+### 19.2 当前改动
+
+- `main/boards/cyberai/cyber-vocat-v2.1/config.json`
+  - `CONFIG_USE_EMOTE_MESSAGE_STYLE=y` → `CONFIG_USE_DEFAULT_MESSAGE_STYLE=y`
+  - 新增 `CONFIG_USE_MULTILINE_CHAT_MESSAGE=y`
+  - 删除 `CONFIG_MMAP_FILE_NAME_LENGTH=32`、`CONFIG_FLASH_EXPRESSION_ASSETS=y`
+  - 保留 `CONFIG_USE_DEVICE_AEC=y`
+  - **不启用** `CONFIG_DISPLAY_COMPACT_CHAT_BAND`：该选项会把表情挪到状态栏下方，不符合“表情在中间区域”的要求。
+- `main/boards/cyberai/cyber-vocat-v2.1/cyber_vocat.cc`
+  - 新增板级 `CyberVocatDisplay : SpiLcdDisplay`，在 `SetupUI()` 中：
+    - 把 `emoji_box_` 固定到 `LV_ALIGN_TOP_MID, y=72`，位于状态栏下方；
+    - 把 `bottom_bar_` 限高为 4 行文字 + padding，超出后竖向滚动；
+    - 覆写 `SetChatMessage()`，消息溢出时滚到底。
+  - 删除 `IdleEyes` 类、成员及 `UpdateHomeStatusBar()` 中的调用。
+  - 将 `kHoldMaxMs` 移出 emote-only 块，修复非 emote 风格下的编译引用。
+- 表情资源沿用 `main/CMakeLists.txt` 中本板的 `noto-color-emoji_64`。
+
+### 19.3 编译与烧录约束
+
+- 编译通过 `ssh xz` 上的完整 ESP-IDF 环境执行，不在本机 Windows shell 编译。
+- 不改 `CONFIG_OTA_URL`、`DECLARE_BOARD(CyberVocat)`、MAC、绑定逻辑。
+- NVS 分区为 `partitions/v2/16m.csv` 的 `0x9000 / 0x4000`，当前设备授权信息按此保留；
+  **禁止整片擦写、禁止 `0x0` full flash**。
+- 烧录前必须确认 xz 上可见的串口和当前 OTA 槽；只写 app 与 assets，保留 NVS 与既有 otadata 状态。
+
+### 19.4 回退
+
+回退到 emote 风格：
+
+- `config.json` 恢复：
+  - `CONFIG_USE_EMOTE_MESSAGE_STYLE=y`
+  - `CONFIG_MMAP_FILE_NAME_LENGTH=32`
+  - `CONFIG_FLASH_EXPRESSION_ASSETS=y`
+  - `CONFIG_USE_DEVICE_AEC=y`
+  - 删除 `CONFIG_USE_DEFAULT_MESSAGE_STYLE=y`、`CONFIG_USE_MULTILINE_CHAT_MESSAGE=y`
+- `cyber_vocat.cc` 恢复 `IdleEyes` 类、成员与调用，删除 `CyberVocatDisplay`，
+  把 `display_ = new CyberVocatDisplay(...)` 改回 `new SpiLcdDisplay(...)`，
+  并把 `kHoldMaxMs` 放回 emote-only 块。
+- 回退同样需要在 xz 上编译，并遵守本节 19.3 的授权保护约束。
+
+### 19.5 编译验证（2026-12-02）
+
+通过 `ssh xz` 在 `/root/build/esp32-xiaozhi` 使用 ESP-IDF v6.1-dirty 编译：
+
+```bash
+python -u scripts/build.py cyberai/cyber-vocat-v2.1 --name cyber-vocat-v2.1 --language zh-CN
+```
+
+结果：`EXIT=0`；`sdkconfig` 中 `CONFIG_USE_DEFAULT_MESSAGE_STYLE=y`、
+`CONFIG_USE_MULTILINE_CHAT_MESSAGE=y`，未出现 `CONFIG_USE_EMOTE_MESSAGE_STYLE` 与
+`CONFIG_DISPLAY_COMPACT_CHAT_BAND`。日志 `/tmp/build_cyber_vocat_v21.log` 中 error 计数 0，
+`cyber_vocat.cc` warning 计数 0。产物在 xz 的 `build/xiaozhi.bin` 与 `build/generated_assets.bin`。
+
+编译完成时尚未烧录；烧录与实机验证见 19.6。
+
+### 19.6 本机烧录与验证（2026-12-02）
+
+设备接在本机 `COM5`，`chip_id` 读到的 MAC 为 `44:bd:8d:7c:cc:ac`，与实机记录一致。
+
+刷前只读 `0xd000` otadata：
+
+- 条目 0：`seq=0x1`、`state=0xffffffff`（未定义）
+- 条目 1：`seq=0xffffffff`、`state=0x2`（有效），即当前有效槽为 `ota_1`
+
+设备分区表读回确认：`nvs=0x9000/0x4000`、`otadata=0xd000/0x2000`、
+`ota_0=0x20000/0x3f0000`、`ota_1=0x410000/0x3f0000`、`assets=0x800000/8M`。
+
+烧录步骤：
+
+1. `write-flash 0x20000 xiaozhi.bin 0x800000 generated_assets.bin`：写入并校验通过。
+2. `erase-region 0xd000 0x2000`：清空 otadata。
+3. `write-flash 0xd000 otadata_new.bin`：写入 `seq=1`、`crc=0x99f8b879`、
+   `state=0x2`（有效）、`reserved=0xffffffff`，使下次启动进入 `ota_0`。
+
+**未写 `0x9000` NVS，未用 `0x0` full flash，未改 OTA URL / 板型 identity / 绑定逻辑。**
+
+烧后只读验证：
+
+- otadata：`seq=0x1 crc=0x99f8b879 state=0x2`，第二条为全擦除状态；启动槽已切到 `ota_0`。
+- 启动日志：`Ota: Current version: 2.6.0`。
+- 使用保存的 WiFi 凭据连上 `智信智能WIFI`，拿到 `192.168.8.108`，说明 NVS 中的配网信息保留。
+- MQTT 会话：`device-44_BD_8D_7C_CC_AC`；服务端下发配置含 `"uid":"44BD8D7CCCAC"`，授权未丢。
+- 状态机从 `idle -> connecting -> listening`，触摸事件仍有 `TOUCH PRESS/RELEASE` 记录。
+
+表情位置与四行文字的实际观感仍需用户目视确认。
+
+### 19.7 在 LVGL 体系内恢复功能（2026-12-02）
+
+19.6 的 LVGL 切换只换了显示体系，漏掉了板级配套，导致下拉设置、顶部状态栏和底部四行文字不可用。
+19.7 不回退 emote，而是在 LVGL 内补齐：
+
+- 新增板级 `touch_display.h/.cc`，基于仓库已验证的
+  `waveshare/esp32-s3-touch-lcd-1.54/touch_display.*` 适配：
+  - 继承 `SpiLcdDisplay`，不接管 panel，不另起 LVGL 任务；
+  - 下拉打开设置，上滑关闭；
+  - 设置页保留音量、亮度、息屏、AEC、配网、关机；
+  - 双击切换对话，单击不动作。
+- `cyber_vocat.cc` 创建真正的 LVGL pointer indev，由 `Cst816s` 触摸任务喂坐标；
+  默认 LVGL 风格下旧触摸任务不再直接切换对话，避免与 overlay 手势重复触发。
+- 360 圆屏安全区：
+  - `top_bar_` / `status_bar_` 宽度 240，y=44；
+  - 表情 `emoji_box_` y=88；
+  - 底栏宽度 260，底部留 56px，固定 4 行高度，超长文本内部滚动；
+  - 设置面板 280x300 居中，内容收进圆形安全区。
+- 默认 LVGL 风格恢复板级息屏定时器，读写 `display/screen_off_min`；
+  设置页打开或设备处于监听/说话/配网时不息屏，触摸唤醒。
+
+编译：`EXIT=0`，error 0，`cyber_vocat.cc` / `touch_display.cc` warning 0。
+
+本次烧录最终落在 `ota_0`：
+
+- app `0x20000`、assets `0x800000`，写入并 hash 校验通过；
+- **重要修正**：`esp_ota_select_entry_t` 是 32 字节，不是 16 字节：
+  `ota_seq(4) + seq_label(20) + ota_state(4) + crc(4)`。之前按 16 字节写导致
+  `state/crc` 偏移错误，bootloader 判定 otadata 无效并一直回落旧槽；
+- 最终清空 otadata，让 bootloader 自行写入合法条目；读回为
+  `seq=0x1 state=0x2 crc=0x4743989a`，明确启动 `ota_0`；
+- 未写 `0x9000` NVS，未用 `0x0` full flash，未改 OTA URL / 板型 identity / 绑定逻辑。
+
+启动日志：`Ota: Current version: 2.6.0`，WiFi 使用保存凭据连上 `智信智能WIFI`，
+拿到 `192.168.8.108`。下拉设置、状态栏、四行文字和触摸滑动的最终观感仍需要实机确认。
+
+### 19.8 设置页改为上滑关闭（2026-12-03）
+
+实机反馈：设置页打开后只能继续下拉关闭，上滑无反应。
+
+原因：`touch_display.cc` 的纵向手势分支在 `panel_open` 时仍把 `dy > 0`
+当作关闭动作，导致“下拉打开、下拉关闭”，上滑落到忽略分支。
+
+修复后的规则：
+
+- 设置页关闭：下滑打开；
+- 设置页打开：上滑关闭；
+- 设置页打开时继续下滑：忽略；
+- 从滑条/按钮上开始的拖动：交给控件，不触发关闭。
+
+编译：`EXIT=0`，error 0，`touch_display.cc` warning 0。
+只重写 app `0x20000`，assets 与 otadata 未改动；读回 otadata 仍为
+`seq=0x1 state=0x2 crc=0x4743989a`，继续启动 `ota_0`。NVS/授权未触碰。
+

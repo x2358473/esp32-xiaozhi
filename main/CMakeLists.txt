@@ -1372,6 +1372,30 @@ if(CONFIG_BOARD_TYPE_ESP_VOCAT OR CONFIG_BOARD_TYPE_CYBERAI_VOCAT_V2_0 OR CONFIG
         file(MAKE_DIRECTORY "${ESP_VOCAT_ASSETS_STAGING}/emoji_large")
         file(COPY "${EMOTE_ASSETS_PATH}/emoji_large/" DESTINATION "${ESP_VOCAT_ASSETS_STAGING}/emoji_large")
         file(COPY "${EMOTE_ASSETS_PATH}/360_360/layout.json" DESTINATION "${ESP_VOCAT_ASSETS_STAGING}/360_360")
+        if(CONFIG_BOARD_TYPE_CYBERAI_VOCAT_V2_1)
+            # Compact 62x80 faces: overlay emoji_small animations on the large icon set; keep
+            # the large set's icons (battery_bg/wifi/battery) so status icons still resolve.
+            # listen.eaf is excluded -- the small variant is 32x15 and unreadable on this 360px
+            # screen, while the large one is 100x46 and matches the clock label size.
+            # file(COPY) preserves source mtime and skips same-age targets, and large/small eafs
+            # ship with the same timestamp -- remove the targets first to force the small faces in.
+            file(GLOB SMALL_EAFS "${EMOTE_ASSETS_PATH}/emoji_small/*.eaf")
+            foreach(SMALL_EAF ${SMALL_EAFS})
+                get_filename_component(EAF_NAME "${SMALL_EAF}" NAME)
+                if(NOT EAF_NAME STREQUAL "listen.eaf")
+                    file(REMOVE "${ESP_VOCAT_ASSETS_STAGING}/emoji_large/${EAF_NAME}")
+                endif()
+            endforeach()
+            file(COPY "${EMOTE_ASSETS_PATH}/emoji_small/" DESTINATION "${ESP_VOCAT_ASSETS_STAGING}/emoji_large"
+                 FILES_MATCHING PATTERN "*.eaf" PATTERN "listen.eaf" EXCLUDE)
+            # Three-band home layout: status bar / small face / large chat area.
+            file(REMOVE "${ESP_VOCAT_ASSETS_STAGING}/360_360/layout.json")
+            file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/boards/cyberai/cyber-vocat-v2.1/assets/360_360/layout.json"
+                 DESTINATION "${ESP_VOCAT_ASSETS_STAGING}/360_360")
+            file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/boards/cyberai/cyber-vocat-v2.1/assets/icons/"
+                 DESTINATION "${ESP_VOCAT_ASSETS_STAGING}/emoji_large"
+                 FILES_MATCHING PATTERN "battery_*.bin" PATTERN "eye_*.bin")
+        endif()
         file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/boards/espressif/esp-vocat/assets/360_360/emote.json"
              DESTINATION "${ESP_VOCAT_ASSETS_STAGING}/360_360")
         file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/boards/espressif/esp-vocat/emoji/low_battery.eaf"
@@ -1382,6 +1406,8 @@ if(CONFIG_BOARD_TYPE_ESP_VOCAT OR CONFIG_BOARD_TYPE_CYBERAI_VOCAT_V2_0 OR CONFIG
             "${CMAKE_CURRENT_SOURCE_DIR}/boards/espressif/esp-vocat/assets/360_360/emote.json"
             "${CMAKE_CURRENT_SOURCE_DIR}/boards/espressif/esp-vocat/emoji/low_battery.eaf"
             "${CMAKE_CURRENT_SOURCE_DIR}/boards/espressif/esp-vocat/emoji/battery_connected.eaf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/boards/cyberai/cyber-vocat-v2.1/assets/360_360/layout.json"
+            "${CMAKE_CURRENT_SOURCE_DIR}/boards/cyberai/cyber-vocat-v2.1/assets/icons"
         )
     else()
         message(WARNING "esp_emote_assets component not found; ESP-VoCat custom emotes will be skipped")

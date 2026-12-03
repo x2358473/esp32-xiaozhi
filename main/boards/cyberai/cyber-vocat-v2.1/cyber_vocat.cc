@@ -10,6 +10,8 @@
 #include "../common/dma_panel.h"
 #endif
 #include "display/lcd_display.h"
+#include "settings.h"
+#include "touch_display.h"
 #include "wifi_board.h"
 
 #if CONFIG_USE_EMOTE_MESSAGE_STYLE
@@ -21,6 +23,7 @@
 #include <esp_timer.h>
 #include <atomic>
 #include <cinttypes>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include "esp_idf_version.h"
@@ -37,8 +40,191 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include "driver/temperature_sensor.h"
+#if CONFIG_USE_EMOTE_MESSAGE_STYLE
+#include "gfx.h"
+#include <wifi_manager.h>
+#endif
 
 #define TAG "Cyber-VoCat-v2.1"
+
+#if CONFIG_USE_EMOTE_MESSAGE_STYLE
+// Home status bar: battery + wifi icons drawn as custom emote image objects.
+// We deliberately leave emote's own bat_percent at -1, so its per-second timer never draws a
+// numeric battery label (the gauge percentage on this board is not calibrated). Custom objects
+// live outside emote's predefined table, so avatar events -- which hide only predefined objects
+// -- leave these icons visible.
+extern "C" {
+const void* emote_acquire_data(emote_handle_t handle, const void* data_ref, size_t size,
+                               void** output_ptr);
+}
+
+namespace {
+class HomeStatusBar {
+public:
+    void Update(emote_handle_t handle, bool wifi_connected, bool wifi_config, int battery_level,
+                bool charging) {
+        if (handle == nullptr || !EnsureObjects(handle)) {
+            return;
+        }
+        // emote creates its own charge/label objects when assets + layout load,
+        // which happens AFTER our custom objects. Re-park them off-screen every tick so
+        // emote's own bolt/digits never reappear over our clean status bar.
+        // status_icon is intentionally NOT hidden -- it is the microphone (LISTENING)
+        // / speaker (SPEAKING) badge the user wants visible.
+        HideEmoteOwnIcons(handle);
+        UpdateWifi(handle, wifi_connected || wifi_config);
+        if (battery_level >= 0) {
+            UpdateBattery(handle, battery_level, charging);
+        }
+    }
+
+private:
+    gfx_obj_t* wifi_obj_ = nullptr;
+    gfx_obj_t* battery_obj_ = nullptr;
+    gfx_obj_t* charge_obj_ = nullptr;
+    gfx_image_dsc_t wifi_dsc_{};
+    gfx_image_dsc_t battery_dsc_{};
+    gfx_image_dsc_t charge_dsc_{};
+    void* wifi_cache_ = nullptr;
+    void* battery_cache_ = nullptr;
+    void* charge_cache_ = nullptr;
+    bool objects_ready_ = false;
+    bool wifi_loaded_ = false;
+    bool wifi_ok_ = false;
+    bool charge_loaded_ = false;
+    bool charge_visible_ = false;
+    int battery_level_shown_ = -1;  // icon index already drawn (-1 = none yet)
+
+    bool EnsureObjects(emote_handle_t handle) {
+        if (objects_ready_) {
+            return true;
+        }
+        wifi_obj_ = emote_create_obj_by_type(handle, "image", "home_wifi_icon");
+        battery_obj_ = emote_create_obj_by_type(handle, "image", "home_battery_icon");
+        charge_obj_ = emote_create_obj_by_type(handle, "image", "home_charge_icon");
+        if (wifi_obj_ == nullptr || battery_obj_ == nullptr || charge_obj_ == nullptr) {
+            return false;
+        }
+        emote_lock(handle);
+        gfx_obj_set_visible(wifi_obj_, false);
+        gfx_obj_set_visible(battery_obj_, false);
+        gfx_obj_set_visible(charge_obj_, false);
+        emote_unlock(handle);
+        objects_ready_ = true;
+        return true;
+    }
+
+    // emote's own charge_icon draws its lightning and battery_label its digits. Hide them
+    // (never move them): emote creates these after our custom objects (assets/layout load
+    // later) and avatar events may re-show them, so re-check every tick. status_icon stays
+    // visible -- it is the microphone/speaker badge the user wants; its position is set
+    // statically in layout.json (x=-30, i.e. left of centre, clear of the battery).
+    // Do NOT gfx_obj_set_pos() the hidden ones off-screen -- a negative-coordinate invalidate
+    // poisoned the dirty-rect tracking and left the eye animation unpainted while sluggish.
+    void HideEmoteOwnIcons(emote_handle_t handle) {
+        emote_lock(handle);
+        const char* own[] = {"charge_icon", "battery_label"};
+        for (const char* name : own) {
+            gfx_obj_t* obj = emote_get_obj_by_name(handle, name);
+            if (obj != nullptr && gfx_obj_get_visible(obj)) {
+                gfx_obj_set_visible(obj, false);
+            }
+        }
+        emote_unlock(handle);
+    }
+
+    // Absolute top-left placement. The 360px round screen is only ~220px wide at y=40
+    // (half-width ~110 around centre 180), so keep the status icons inside x=70..290.
+    bool LoadIcon(emote_handle_t handle, gfx_obj_t* obj, gfx_image_dsc_t* dsc, void** cache,
+                  const char* name, gfx_coord_t x, gfx_coord_t y) {
+        if (obj == nullptr) {
+            return false;
+        }
+        icon_data_t* icon = nullptr;
+        if (emote_get_icon_data_by_name(handle, name, &icon) != ESP_OK || icon == nullptr ||
+            icon->data == nullptr || icon->size <= sizeof(gfx_image_header_t)) {
+            return false;
+        }
+        const void* src = emote_acquire_data(handle, icon->data, icon->size, cache);
+        if (src == nullptr) {
+            return false;
+        }
+        std::memcpy(&dsc->header, src, sizeof(gfx_image_header_t));
+        dsc->data = static_cast<const uint8_t*>(src) + sizeof(gfx_image_header_t);
+        dsc->data_size = icon->size - sizeof(gfx_image_header_t);
+        emote_lock(handle);
+        gfx_img_set_src(obj, dsc);        // updates geometry from the header
+        gfx_obj_set_pos(obj, x, y);       // align disabled; absolute placement
+        gfx_obj_set_visible(obj, true);
+        emote_unlock(handle);
+        return true;
+    }
+
+    void UpdateWifi(emote_handle_t handle, bool connected) {
+        if (wifi_loaded_ && connected == wifi_ok_) {
+            return;  // icons never change while the state holds
+        }
+        const char* name = connected ? "icon_wifi_ok" : "icon_WiFi_fail";
+        // Align visible artwork tops at y=40. icon_wifi_ok starts 5px below its
+        // canvas top, icon_WiFi_fail starts at 0, so shift their canvas y accordingly.
+        gfx_coord_t y = connected ? 35 : 40;
+        if (LoadIcon(handle, wifi_obj_, &wifi_dsc_, &wifi_cache_, name, 82, y)) {
+            wifi_loaded_ = true;
+            wifi_ok_ = connected;
+        }
+    }
+
+    void UpdateBattery(emote_handle_t handle, int level, bool charging) {
+        // Snap to a 5-step fill icon; reload only when the displayed bucket changes.
+        // While charging, show the empty shell battery_00 with our bolt drawn inside it
+        // (no fill percentage, per the user's request); on unplug restore the true level.
+        int idx;
+        if (charging) {
+            idx = 0;
+        } else if (level >= 88) {
+            idx = 4;
+        } else if (level >= 63) {
+            idx = 3;
+        } else if (level >= 38) {
+            idx = 2;
+        } else if (level >= 13) {
+            idx = 1;
+        } else {
+            idx = 0;
+        }
+        if (battery_level_shown_ != idx) {
+            static const char* names[] = {"battery_00", "battery_25", "battery_50", "battery_75",
+                                          "battery_100"};
+            if (LoadIcon(handle, battery_obj_, &battery_dsc_, &battery_cache_, names[idx], 264,
+                         40)) {
+                battery_level_shown_ = idx;
+            }
+        }
+        // The bolt sits inside the empty shell, a little left of the battery's right cap.
+        if (charging) {
+            if (!charge_loaded_) {
+                if (LoadIcon(handle, charge_obj_, &charge_dsc_, &charge_cache_, "battery_charge",
+                             268, 42)) {
+                    charge_loaded_ = true;
+                    charge_visible_ = true;
+                }
+            } else if (!charge_visible_) {
+                emote_lock(handle);
+                gfx_obj_set_visible(charge_obj_, true);
+                emote_unlock(handle);
+                charge_visible_ = true;
+            }
+        } else if (charge_visible_) {
+            emote_lock(handle);
+            gfx_obj_set_visible(charge_obj_, false);
+            emote_unlock(handle);
+            charge_visible_ = false;
+        }
+    }
+};
+
+}  // namespace
+#endif  // CONFIG_USE_EMOTE_MESSAGE_STYLE
 
 namespace Motion {
 struct AccelSample {
@@ -542,6 +728,18 @@ private:
     esp_timer_handle_t screen_off_timer_ = nullptr;
     std::atomic<bool> screen_off_{false};
     uint8_t saved_brightness_ = 0;
+#else
+    lv_indev_t* touch_indev_ = nullptr;
+    std::atomic<bool> touch_pressed_{false};
+    std::atomic<int> touch_x_{0};
+    std::atomic<int> touch_y_{0};
+    esp_timer_handle_t screen_off_timer_ = nullptr;
+    std::atomic<bool> screen_off_{false};
+    uint8_t saved_brightness_ = 70;
+    std::atomic<int> screen_off_minutes_{10};
+#endif
+#if CONFIG_USE_EMOTE_MESSAGE_STYLE
+    HomeStatusBar home_status_;
 #endif
     TaskHandle_t charge_task_handle_ = nullptr;
     TaskHandle_t touch_task_handle_ = nullptr;
@@ -561,6 +759,73 @@ private:
             self->display_->SetEmotion("neutral");
         }
     }
+
+#if !CONFIG_USE_EMOTE_MESSAGE_STYLE
+    static void touch_read_callback(lv_indev_t* indev, lv_indev_data_t* data) {
+        auto* self = static_cast<CyberVocat*>(lv_indev_get_user_data(indev));
+        if (self == nullptr) {
+            data->state = LV_INDEV_STATE_RELEASED;
+            return;
+        }
+        data->point.x = self->touch_x_.load();
+        data->point.y = self->touch_y_.load();
+        data->state = self->touch_pressed_.load() ? LV_INDEV_STATE_PRESSED
+                                                  : LV_INDEV_STATE_RELEASED;
+    }
+
+    void ArmScreenOffTimerDefault() {
+        if (screen_off_timer_ == nullptr) {
+            return;
+        }
+        esp_timer_stop(screen_off_timer_);
+        const int minutes = screen_off_minutes_.load();
+        if (minutes <= 0 || screen_off_.load()) {
+            return;
+        }
+        esp_timer_start_once(screen_off_timer_, static_cast<uint64_t>(minutes) * 60ULL * 1000000ULL);
+    }
+
+    static void screen_off_timer_callback_default(void* arg) {
+        auto* self = static_cast<CyberVocat*>(arg);
+        if (self != nullptr) {
+            self->EnterScreenOffDefault();
+        }
+    }
+
+    void EnterScreenOffDefault() {
+        if (screen_off_.load()) {
+            return;
+        }
+        auto* display = static_cast<CyberVocatDisplay*>(display_);
+        const auto state = Application::GetInstance().GetDeviceState();
+        if ((display != nullptr && display->IsSettingBoxOpen()) ||
+            state == kDeviceStateListening || state == kDeviceStateSpeaking ||
+            IsInWifiConfigMode()) {
+            ArmScreenOffTimerDefault();
+            return;
+        }
+        screen_off_.store(true);
+        if (backlight_ != nullptr) {
+            saved_brightness_ = backlight_->brightness();
+            backlight_->SetBrightness(0, false);
+        }
+        ESP_LOGI(TAG, "Screen off after %d min idle", screen_off_minutes_.load());
+    }
+
+    void WakeScreenDefault() {
+        if (!screen_off_.load()) {
+            ArmScreenOffTimerDefault();
+            return;
+        }
+        screen_off_.store(false);
+        if (backlight_ != nullptr) {
+            const uint8_t level = saved_brightness_ >= 5 ? saved_brightness_ : 70;
+            backlight_->SetBrightness(level, false);
+        }
+        ESP_LOGI(TAG, "Screen on");
+        ArmScreenOffTimerDefault();
+    }
+#endif
 
     void ShowTemporaryEmotion(const char* emotion, uint32_t duration_ms) {
         if (display_ == nullptr || emotion == nullptr) {
@@ -678,6 +943,26 @@ private:
         }
     }
 
+#if CONFIG_USE_EMOTE_MESSAGE_STYLE
+    void UpdateHomeStatusBar() {
+        if (display_ == nullptr) {
+            return;
+        }
+        auto* emote_display = static_cast<emote::EmoteDisplay*>(display_);
+        emote_handle_t handle = emote_display->GetEmoteHandle();
+        if (handle == nullptr) {
+            return;  // assets not loaded yet; the next battery tick will retry
+        }
+        auto& wifi = WifiManager::GetInstance();
+        int level = 0;
+        bool charging = false, discharging = false;
+        if (charge_ != nullptr && !charge_->GetSnapshot(level, charging, discharging)) {
+            level = -1;  // gauge unavailable; leave the last drawn icon as-is
+        }
+        home_status_.Update(handle, wifi.IsConnected(), wifi.IsConfigMode(), level, charging);
+    }
+#endif
+
     static void battery_task(void* arg) {
         auto* self = static_cast<CyberVocat*>(arg);
         while (true) {
@@ -688,6 +973,9 @@ private:
                 if (healthy && !self->power_off_requested_.load())
                     self->HandleBatteryEmotions();
             }
+#if CONFIG_USE_EMOTE_MESSAGE_STYLE
+            self->UpdateHomeStatusBar();
+#endif
             vTaskDelay(pdMS_TO_TICKS(healthy ? 2000 : 5000));
         }
     }
@@ -862,10 +1150,11 @@ private:
             return;
         }
         Cst816s* touchpad = self->cst816s_;
+#if CONFIG_USE_EMOTE_MESSAGE_STYLE
         auto& app = Application::GetInstance();
         auto& board = (CyberVocat&)Board::GetInstance();
 
-#if CONFIG_USE_EMOTE_MESSAGE_STYLE
+        constexpr int64_t kHoldMaxMs = 5000;
         // Thresholds for the only gestures that still exist on the closed page: pull down to
         // open it, double tap to talk, swipe up to close it.
         constexpr int kPullDownDy = 70;
@@ -873,7 +1162,6 @@ private:
         constexpr int kSwipeUpDy = 70;
         constexpr int kTapSlop = 24;
         constexpr int64_t kTapMaxMs = 700;
-        constexpr int64_t kHoldMaxMs = 5000;
         constexpr int64_t kDoubleTapMs = 380;
         constexpr int kDoubleTapSlop = 30;
 
@@ -882,7 +1170,6 @@ private:
         int64_t last_tap_ms = 0;
         int last_tap_x = 0;
         int last_tap_y = 0;
-#endif
 
         while (true) {
 #if CONFIG_USE_EMOTE_MESSAGE_STYLE
@@ -1003,11 +1290,13 @@ private:
                 continue;
             }
 
+#if CONFIG_USE_EMOTE_MESSAGE_STYLE
             const auto& press = touchpad->GetTouchPoint();
             const int start_x = press.x;
             const int start_y = press.y;
             int last_x = start_x;
             int last_y = start_y;
+#endif
             int read_failures = 0;
             const int64_t press_ms = esp_timer_get_time() / 1000;
 #if CONFIG_USE_EMOTE_MESSAGE_STYLE
@@ -1031,21 +1320,23 @@ private:
                 if (touchpad->CheckTouchEvent() != Cst816s::TOUCH_HOLD) {
                     break;
                 }
+#if CONFIG_USE_EMOTE_MESSAGE_STYLE
                 const auto& point = touchpad->GetTouchPoint();
                 last_x = point.x;
                 last_y = point.y;
+#endif
             }
             if (read_failures > 0) {
                 ESP_LOGW(TAG, "Gesture survived %d failed touch reads", read_failures);
             }
 
+#if CONFIG_USE_EMOTE_MESSAGE_STYLE
             const int64_t release_ms = esp_timer_get_time() / 1000;
             const int dx = last_x - start_x;
             const int dy = last_y - start_y;
             const int adx = dx < 0 ? -dx : dx;
             const int ady = dy < 0 ? -dy : dy;
 
-#if CONFIG_USE_EMOTE_MESSAGE_STYLE
             if (page != nullptr) {
                 if (dy > kPullDownDy && dy > adx && start_y < kPullDownStartY) {
                     if (page->Show()) {
@@ -1087,6 +1378,25 @@ private:
                 app.ToggleChatState();
             }
         }
+#else
+        while (true) {
+            const bool pressed = self->touch_pressed_.load();
+            if (!pressed && !touchpad->WaitForTouchEvent(pdMS_TO_TICKS(50))) {
+                continue;
+            }
+            if (!touchpad->UpdateTouchPoint()) {
+                vTaskDelay(pdMS_TO_TICKS(15));
+                continue;
+            }
+            const auto& point = touchpad->GetTouchPoint();
+            self->touch_x_.store(point.x);
+            self->touch_y_.store(point.y);
+            self->touch_pressed_.store(point.num > 0);
+            if (point.num > 0) {
+                vTaskDelay(pdMS_TO_TICKS(15));
+            }
+        }
+#endif
     }
 
     void InitializeCharge() {
@@ -1097,6 +1407,16 @@ private:
 
     void InitializeCst816sTouchPad() {
         cst816s_ = new Cst816s(i2c_bus_, 0x15);
+
+#if !CONFIG_USE_EMOTE_MESSAGE_STYLE
+        {
+            DisplayLockGuard lock(display_);
+            touch_indev_ = lv_indev_create();
+            lv_indev_set_type(touch_indev_, LV_INDEV_TYPE_POINTER);
+            lv_indev_set_read_cb(touch_indev_, &CyberVocat::touch_read_callback);
+            lv_indev_set_user_data(touch_indev_, this);
+        }
+#endif
 
         xTaskCreatePinnedToCore(touch_event_task, "touch_task", 5 * 1024, this, 5,
                                 &touch_task_handle_, 1);
@@ -1299,9 +1619,17 @@ private:
         display_ = new emote::EmoteDisplay(display_dma_panel_.get(), panel_io, DISPLAY_WIDTH,
                                            DISPLAY_HEIGHT);
 #else
-        display_ = new SpiLcdDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
-                                     DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X,
-                                     DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+        auto* display = new CyberVocatDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                              DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X,
+                                              DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+        display_ = display;
+        display->SetConfigModeHandler([this]() { EnterWifiConfigMode(); });
+        display->SetShutdownHandler([this]() { RequestPowerOff(); });
+        display->SetWakeHandler([this]() { WakeScreenDefault(); });
+        display->SetScreenOffHandler([this](int minutes) {
+            screen_off_minutes_.store(minutes);
+            ArmScreenOffTimerDefault();
+        });
 #endif
         backlight_ = new PwmBacklight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
         backlight_->RestoreBrightness();
@@ -1344,19 +1672,22 @@ public:
 #if CONFIG_USE_EMOTE_MESSAGE_STYLE
         // The settings page borrows the panel and the emote handle, so it has to go first.
         settings_page_.reset();
+#else
+        if (touch_indev_ != nullptr) {
+            lv_indev_delete(touch_indev_);
+            touch_indev_ = nullptr;
+        }
 #endif
         delete display_;
         // The board and its backlight live for the entire device lifetime.
 
         // Remove GPIO ISR handler
         gpio_isr_handler_remove(TP_PIN_NUM_INT);
-#if CONFIG_USE_EMOTE_MESSAGE_STYLE
         if (screen_off_timer_ != nullptr) {
             esp_timer_stop(screen_off_timer_);
             esp_timer_delete(screen_off_timer_);
             screen_off_timer_ = nullptr;
         }
-#endif
         if (emotion_reset_timer_ != nullptr) {
             esp_timer_stop(emotion_reset_timer_);
             esp_timer_delete(emotion_reset_timer_);
@@ -1390,6 +1721,25 @@ public:
             .skip_unhandled_events = true,
         };
         ESP_ERROR_CHECK(esp_timer_create(&screen_off_args, &screen_off_timer_));
+#else
+        const esp_timer_create_args_t screen_off_args = {
+            .callback = &CyberVocat::screen_off_timer_callback_default,
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "screen_off",
+            .skip_unhandled_events = true,
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&screen_off_args, &screen_off_timer_));
+        {
+            Settings display_settings("display", true);
+            int minutes = display_settings.GetInt("screen_off_min", 10);
+            if (minutes < 0) {
+                minutes = 0;
+            } else if (minutes > 30) {
+                minutes = 30;
+            }
+            screen_off_minutes_.store(minutes);
+        }
 #endif
 
         InitializePower();
@@ -1403,6 +1753,8 @@ public:
         InitializeHeadTouch();
 #if CONFIG_USE_EMOTE_MESSAGE_STYLE
         ArmScreenOffTimer();
+#else
+        ArmScreenOffTimerDefault();
 #endif
     }
 

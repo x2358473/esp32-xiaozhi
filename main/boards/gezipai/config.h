@@ -70,4 +70,10 @@
 
 #define EARPHONE_CK_PIN GPIO_NUM_16
 
+// 在线故事云服务（部署方法见 /opt/xiaozhi/story-cloud-deploy.md）
+// base 为服务地址，不含结尾斜杠；留空则 MCP 工具会提示先配置。
+// key 建议留空，首次用语音指令配置：调用 self.story.setup 写入 NVS。
+#define STORY_SERVICE_BASE "http://192.168.22.153:8080"
+#define STORY_API_KEY "sc_R5Qk_R3MPr9qWc2USPgAGIcarQQ4KQqnWGVo2ELkJ5s"
+
 #endif // _BOARD_CONFIG_H_

@@ -4,14 +4,23 @@
 #include "application.h"
 #include "button.h"
 #include "config.h"
+#include "mcp_server.h"
+#include "settings.h"
 
-#include <esp_log.h>
+#include <cJSON.h>
 #include <driver/i2c_master.h>
 #include <driver/gpio.h>
 #include <esp_adc/adc_oneshot.h>
 #include <esp_adc/adc_cali.h>
 #include <esp_adc/adc_cali_scheme.h>
+#include <esp_log.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include <cctype>
+#include <memory>
+#include <string>
 
 #define TAG "gezipai"
 #define BATTERY_ADC_CHANNEL ADC_CHANNEL_2
@@ -30,6 +39,11 @@ private:
     adc_oneshot_unit_handle_t adc1_handle_ = nullptr;
     adc_cali_handle_t adc1_cali_handle_ = nullptr;
     bool adc_calibrated_ = false;
+
+    // 在线故事播放：查询服务端拿音频地址，再交给 Application 的 notify 管线
+    void InitializeStoryTools();
+    void StartStoryQuery(const std::string& keyword);
+    static void StoryQueryTask(void* arg);
 
     esp_timer_handle_t battery_timer_ = nullptr;
     int last_battery_voltage_ = 0;
@@ -329,6 +343,7 @@ public:
 
         UpdateBatteryStatus();
         InitializeTimer();
+        InitializeStoryTools();
     }
 
     ~GezipaiBoard() override {
@@ -376,5 +391,155 @@ public:
         return true;
     }
 };
+
+namespace {
+
+// 优先读 NVS（self.story.setup 写入），没有则用 config.h 的编译期默认值
+std::string StorySetting(const char* key, const char* fallback) {
+    Settings settings("story", false);
+    auto value = settings.GetString(key, "");
+    if (value.empty()) {
+        return std::string(fallback);
+    }
+    return value;
+}
+
+std::string UrlEncode(const std::string& text) {
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(text.size() * 3);
+    for (unsigned char c : text) {
+        if (std::isalnum(static_cast<int>(c)) != 0 || c == '-' || c == '_' || c == '.' ||
+            c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+void GezipaiBoard::InitializeStoryTools() {
+    auto& mcp_server = McpServer::GetInstance();
+
+    mcp_server.AddTool(
+        "self.story.play",
+        "在线讲故事或放音乐。用户想听故事、儿歌、音乐时调用；keyword 传故事名或关键词，例如 盘古开天、"
+        "恐龙、睡前、西游记第十集。不要传文件名。",
+        PropertyList({Property("keyword", kPropertyTypeString)}),
+        [this](const PropertyList& properties) -> ReturnValue {
+            auto keyword = properties["keyword"].value<std::string>();
+            StartStoryQuery(keyword);
+            return true;
+        });
+
+    mcp_server.AddTool("self.story.stop", "停止当前正在播放的故事或音乐。", PropertyList(),
+                       [](const PropertyList&) -> ReturnValue {
+                           Application::GetInstance().Schedule([]() {
+                               Application::GetInstance().StopMediaPlayback();
+                           });
+                           return true;
+                       });
+
+    mcp_server.AddTool(
+        "self.story.setup", "配置在线故事服务的地址和访问 key。仅当用户明确要求配置故事服务时调用。",
+        PropertyList({Property("base_url", kPropertyTypeString),
+                      Property("api_key", kPropertyTypeString)}),
+        [](const PropertyList& properties) -> ReturnValue {
+            Settings settings("story", true);
+            settings.SetString("base", properties["base_url"].value<std::string>());
+            settings.SetString("key", properties["api_key"].value<std::string>());
+            ESP_LOGI(TAG, "故事服务配置已更新");
+            return true;
+        });
+}
+
+void GezipaiBoard::StartStoryQuery(const std::string& keyword) {
+    auto* context = new std::string(keyword);
+    if (xTaskCreate(StoryQueryTask, "story_query", 6144, context, 3, nullptr) != pdPASS) {
+        delete context;
+        ESP_LOGE(TAG, "创建故事查询任务失败");
+    }
+}
+
+void GezipaiBoard::StoryQueryTask(void* arg) {
+    std::unique_ptr<std::string> keyword(static_cast<std::string*>(arg));
+    std::string stream_url;
+
+    do {
+        auto base = StorySetting("base", STORY_SERVICE_BASE);
+        auto key = StorySetting("key", STORY_API_KEY);
+        if (base.empty()) {
+            ESP_LOGE(TAG, "未配置故事服务地址，请调用 self.story.setup");
+            break;
+        }
+        if (key.empty()) {
+            ESP_LOGE(TAG, "未配置故事服务 key，请调用 self.story.setup");
+            break;
+        }
+
+        auto network = Board::GetInstance().GetNetwork();
+        if (network == nullptr) {
+            ESP_LOGE(TAG, "网络未就绪");
+            break;
+        }
+
+        std::string url = base + "/v1/pick?q=" + UrlEncode(*keyword) + "&key=" + UrlEncode(key);
+        auto http = network->CreateHttp(10);
+        if (http == nullptr) {
+            ESP_LOGE(TAG, "创建 HTTP 客户端失败");
+            break;
+        }
+
+        http->SetHeader("Accept", "application/json");
+        if (!http->Open("GET", url)) {
+            ESP_LOGE(TAG, "请求故事服务失败: %s", url.c_str());
+            http->Close();
+            break;
+        }
+        auto body = http->ReadAll();
+        http->Close();
+
+        cJSON* root = cJSON_Parse(body.c_str());
+        if (root == nullptr) {
+            ESP_LOGE(TAG, "解析响应失败: %s", body.substr(0, 80).c_str());
+            break;
+        }
+        auto* item = cJSON_GetObjectItem(root, "url");
+        if (cJSON_IsString(item) && item->valuestring != nullptr) {
+            stream_url = item->valuestring;
+        }
+        cJSON_Delete(root);
+    } while (false);
+
+    if (stream_url.empty()) {
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    ESP_LOGI(TAG, "故事地址: %s", stream_url.c_str());
+
+    // 工具调用时设备还在播 "好的"，必须等回到 Idle 才能起播（最长等 15 秒）
+    auto& app = Application::GetInstance();
+    for (int i = 0; i < 75; ++i) {
+        if (app.GetDeviceState() == kDeviceStateIdle) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+
+    std::string captured = stream_url;
+    app.Schedule([captured]() {
+        if (!Application::GetInstance().PlayMediaUrl(captured)) {
+            ESP_LOGW(TAG, "故事起播失败（设备忙或状态不符）");
+        }
+    });
+
+    vTaskDelete(nullptr);
+}
 
 DECLARE_BOARD(GezipaiBoard);
