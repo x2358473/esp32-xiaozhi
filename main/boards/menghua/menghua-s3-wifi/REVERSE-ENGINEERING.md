@@ -9,36 +9,55 @@
 
 把下面这些值填好发回来即可：
 
-| 项目 | 宏 / 构造参数 | 值 |
+**状态：已全部从 `menghua-app.elf` 提取完毕（IDA Pro 9.5，2026-12-09）。**
+IDA 9.5 的 Xtensa Hex-Rays（F5）不可用，全程用「反汇编 + 交叉引用 + 断言串签名」完成。
+
+| 项目 | 宏 / 构造参数 | 值 | 证据 |
+|---|---|---|---|
+| 显示 SPI SCLK | `DISPLAY_SCL` | **GPIO16** | `spi_bus_config_t.sclk_io_num`，板级构造 0x4202893B–0x42028967 |
+| 显示 SPI MOSI | `DISPLAY_SDA` | **GPIO15** | 同上 `mosi_io_num`（`miso=-1`,`quadwp/hd=-1`） |
+| 显示 DC | `DISPLAY_DC` | **GPIO17** | `esp_lcd_panel_io_spi_config_t.dc_gpio_num=0x11` |
+| 显示 RST | `DISPLAY_RES` | **GPIO18** | `esp_lcd_panel_dev_config_t.reset_gpio_num=0x12` |
+| 显示 CS | `DISPLAY_CS` | **GPIO21** | 同上 `cs_gpio_num=0x15`（并非 NC） |
+| 显示宽度 | `DISPLAY_WIDTH` | **284** | `MenghuaSpiLcdDisplay` 构造实参 a13=0x11C |
+| 显示高度 | `DISPLAY_HEIGHT` | **240** | 同 a14=0xF0 |
+| offset_x / offset_y | `DISPLAY_OFFSET_X/Y` | **0 / 0** | 栈实参 sp+0 / sp+4 |
+| mirror_x / mirror_y / swap_xy | `DISPLAY_MIRROR_X/Y`, `DISPLAY_SWAP_XY` | **true / false / true** | 实参 a14=1、a15=0、sp+?=1，且 `mirror(panel,1,0)` + `swap_xy(panel,1)` |
+| 背光引脚 | `DISPLAY_BACKLIGHT_PIN` | **GPIO14** | `PwmBacklight::PwmBacklight(0xE, 0, 25000)` |
+| 背光反相 | `DISPLAY_BACKLIGHT_OUTPUT_INVERT` | **false** | 同上第二参 0 |
+| 按键 | `BOOT_BUTTON_GPIO` | **GPIO0** | `Button(0, false, 1000ms, 0, false)` @0x42023110 |
+| VB6824 UART TX | `CODEC_TX_GPIO`（ESP32 发） | **GPIO9** | `VbAduioCodec(9,10)` → `uart_set_pin(1, 9, 10, -1, -1)` |
+| VB6824 UART RX | `CODEC_RX_GPIO`（ESP32 收） | **GPIO10** | 同上；UART1，波特率 **2000000** |
+| ML307 UART TX/RX | `ML307_TX_PIN` / `ML307_RX_PIN` | **GPIO44 / GPIO43** | `DualNetworkBoard(44,43,-1,0)` → `Ml307Board` → `AtModem` → `AtUart(tx,rx)` → UART2 |
+| 电源管理 GPIO 1 | `PowerManager(gpio1, ...)` | **GPIO12** | `new PowerManager(0xC, 0xB, 690, 541, nullptr)`，`gpio_config(mode=INPUT)` |
+| 电源管理 GPIO 2 | `PowerManager(..., gpio2, ...)` | **GPIO11** | 同上 |
+| 电池 ADC 通道 | `PowerManager(..., adc_channel)` | **ADC_UNIT_2 / ADC2_CH0** | `gpio>10 ⇒ (unit=ADC2, ch=gpio-11)`；GPIO11→ch0 |
+| 电池电压区间 | `PowerManager(..., vmin, vmax)` 两个 int | **vmin=541 / vmax=690**（mV） | ctor 存 this+0x54=541、this+0x50=690；`CheckBattery()` 6 点表起始 541，步长 ≈24，`≥661→100%` |
+
+补充确认（不在上表但影响显示正确性，务必一并写入）：
+
+| 项目 | 值 | 证据 |
 |---|---|---|
-| 显示 SPI SCLK | `DISPLAY_SCL` | ? |
-| 显示 SPI MOSI | `DISPLAY_SDA` | ? |
-| 显示 DC | `DISPLAY_DC` | ? |
-| 显示 RST | `DISPLAY_RES` | ? |
-| 显示 CS | `DISPLAY_CS`（可能是 `GPIO_NUM_NC`） | ? |
-| 显示宽度 | `DISPLAY_WIDTH` | ? |
-| 显示高度 | `DISPLAY_HEIGHT` | ? |
-| offset_x / offset_y | `DISPLAY_OFFSET_X/Y` | ? |
-| mirror_x / mirror_y / swap_xy | `DISPLAY_MIRROR_X/Y`, `DISPLAY_SWAP_XY` | ? |
-| 背光引脚 | `DISPLAY_BACKLIGHT_PIN` | ? |
-| 背光反相 | `DISPLAY_BACKLIGHT_OUTPUT_INVERT` | ? |
-| 按键 | `BOOT_BUTTON_GPIO` | ? |
-| VB6824 UART TX | `CODEC_TX_GPIO`（ESP32 发） | ? |
-| VB6824 UART RX | `CODEC_RX_GPIO`（ESP32 收） | ? |
-| ML307 UART TX/RX | `ML307_TX_PIN` / `ML307_RX_PIN` | ? |
-| 电源管理 GPIO 1 | `PowerManager(gpio1, ...)` | ? |
-| 电源管理 GPIO 2 | `PowerManager(..., gpio2, ...)` | ? |
-| 电池 ADC 通道 | `PowerManager(..., adc_channel)` | ? |
-| 电池电压区间 | `PowerManager(..., vmin, vmax)` 两个 int | ? |
+| LCD SPI 时钟 | **40 MHz**（`0x2625A00`） | `io_config.pclk_hz`，字面量 `dword_4200212C` |
+| SPI 模式 | **0**（MODE0） | `io_config.spi_mode = 0` |
+| trans_queue_depth / cmd / param bits | **10 / 8 / 8** | 同上结构体 |
+| 颜色反转 | **true** | `esp_lcd_panel_invert_color(panel, 1)` |
+| 像素格式 | **16 bpp (RGB565)** | `bits_per_pixel = 0x10` |
+| panel 操作顺序 | `reset → init → invert_color(1) → swap_xy(1) → mirror(1,0)` | 0x420286A4–0x420286D6 |
+| `max_transfer_sz` | **22720**（= 284×40×2） | `dword_42002168` |
+| 背光 PWM 频率 | **25 kHz** | `dword_42001FD4 = 25000` |
+| 额外按键 | **GPIO2 / GPIO4** 各一个 `Button`（疑为音量±，未验证功能） | 板级构造连建 3 个 `Button`（this+0x30/0xB8/0x140） |
+| 默认网络类型 | **0（WiFi）** | `DualNetworkBoard(..., default_net_type=0)` |
 
 填充示例（改这一处即可复用已建好的板目录）：
 
 ```c
 // main/boards/menghua/menghua-s3-wifi/config.h
-#define DISPLAY_SCL GPIO_NUM_xx
-#define DISPLAY_SDA GPIO_NUM_xx
+#define DISPLAY_SCL GPIO_NUM_16
+#define DISPLAY_SDA GPIO_NUM_15
 ...
 ```
+
 
 ---
 
@@ -118,6 +137,36 @@ entry = 0x40379a44
 |---|---|
 | `0x420195c3` | **极可能位于 `power_manager.h` 内的函数**（该指令 l32r 到字面量 0x42002040，其值是基址 0x3c1eaa28，配合 `+0x28` 偏移即 `0x3c1eaa50` = power_manager.h）。从这里出发找 `PowerManager` 构造可拿到两个 GPIO 与 ADC 通道。 |
 
+**已确认的关键函数地址（2026-12-09 补充）：**
+
+| 地址 | 含义 |
+|---|---|
+| `0x4202872C` | `MenghuaS3::MenghuaS3()` 板级构造函数（内联了 SPI / LCD / Backlight / PowerManager / codec） |
+| `0x42028610` | `MenghuaS3::InitializeLcdDisplay()`（`__FILE__` = `./firmware/00-menghua-s3/menghua-s3.cc`） |
+| `0x4202893B`–`0x42028967` | 板级构造里的 `spi_bus_config_t` 赋值 + `spi_bus_initialize(SPI3_HOST,…)` |
+| `0x42028628`–`0x420286D6` | `esp_lcd_panel_io_spi_config_t` / `esp_lcd_panel_dev_config_t` 赋值 + panel 操作序列 |
+| `0x4202870E` | `MenghuaSpiLcdDisplay` 构造调用（width/height/mirror/swap 实参在这里） |
+| `0x4202AC0C` | `MenghuaSpiLcdDisplay::MenghuaSpiLcdDisplay(...)` |
+| `0x4202AA14` | `SpiLcdDisplay::SpiLcdDisplay(...)`（width@+4, height@+8, panel_io@+0x6C, panel@+0x70） |
+| `0x42020A28` | `PwmBacklight::PwmBacklight(gpio_num_t, bool, uint32_t)` |
+| `0x4202813C` | `PowerManager::PowerManager(gpio_num_t, gpio_num_t, int, int, adc_oneshot_unit_handle_t)` |
+| `0x42027E6C` | `PowerManager::CheckBattery()`（ADC 读取 + mV 均值 + 6 点表 → 百分比） |
+| `0x42023110` | `Button::Button(gpio_num_t, bool, uint16_t, uint16_t, bool)`（gpio 存 this+0） |
+| `0x42032414` | `VbAduioCodec` 构造（外包，转发 tx/rx） |
+| `0x42033468` | `VbAduioCodec` 内层 ctor：`uart_param_config` + `uart_set_pin(1, tx, rx, -1, -1)` + `uart_driver_install` + 建 `__uart_task` |
+| `0x4202373C` | `DualNetworkBoard(ml307_tx_pin, ml307_rx_pin, ml307_dtr_pin, default_net_type)` |
+| `0x420235EC` | `DualNetworkBoard::InitializeCurrentBoard()`（`network_type_==1` → ML307，否则 WiFi） |
+| `0x4202391C` | `Ml307Board(tx, rx, dtr)` |
+| `0x42034C74` | `AtModem(tx, rx, dtr, …)`（AT+CGMR 探测 EC801E/NT26K） |
+| `0x42051424` | `AtUart(tx, rx, dtr)`（`uart_num` 硬编码 2） |
+| `0x42051508` | `AtUart::Initialize()`（`uart_set_pin(uart_num_, this+0, this+4, -1, -1)`） |
+| `0x4209BB68` / `0x4209BBC8` / `0x4209BDA0` / `0x4209BD3C` / `0x4209BCD4` / `0x4209B9B8` / `0x4209C524` | `esp_lcd_panel_reset` / `init` / `invert_color` / `swap_xy` / `mirror` / `new_panel_st7789` / `new_panel_io_spi` 的 IDF 包装 |
+
+板级对象字段布局（供继续排查用）：
+3 个 `Button` 占 `+0x30 / +0xB8 / +0x140`（每个 0x88 字节），显示对象 `+0x1F0`，
+`PowerManager*` `+0x1F4`，`AudioCodec*`（VB6824）`+0x204`。
+
+
 字面量池（`.irom0.text` 开头 0x42002000–0x42002400）里存放着上述 `__FILE__`
 指针，例如：
 
@@ -160,11 +209,23 @@ entry = 0x40379a44
    若 1.9.7 改成了别的封装，退而在 `uart_set_pin(uart_num, tx, rx, ...)` 调用点里找。
 7. **取 ML307 UART**：找 `DualNetworkBoard(ML307_TX_PIN, ML307_RX_PIN, ...)` 构造实参。
 
-### IDA 小技巧
+### IDA 小技巧（2026-12-09 实测修订）
 
 - Xtensa 的常量多为 `movi a?, <imm>`；把小端立即数当十进制看，值就是 GPIO 号。
 - `GPIO_NUM_NC` 编译后是 **-1**（`0xffffffff`），不是 0。
-- 反编译视图（F5）对 Xtensa 支持较好，能直接把 `buscfg.mosi_io_num = 41;` 之类还原出来。
+- **IDA 9.5 没有 Xtensa 的 Hex-Rays**：`ida_hexrays.init_hexrays_plugin()` 返回 False，
+  `decompile()` 返回 None。别在 F5 上浪费时间，用下面的组合替代：
+  1. 断言串即函数签名。`MenghuaSpiLcdDisplay::MenghuaSpiLcdDisplay(...)`、
+     `esp_lcd_new_panel_io_spi(...)`、`uart_set_pin(...)` 这类 `ESP_ERROR_CHECK` 包装下的
+     断言文本**带完整形参名和个数**，等于白送参数含义。用字符串的交叉引用定位调用点。
+  2. 栈上结构体靠 `s32i.n aX, a1, <off>` 逐个落位，配合 IDF 头文件的字段偏移换算
+     （注意 IDA 的 `sp + 0xA0 + var_XX` 里 `var_XX = -XX`，实际偏移 = `0xA0 - XX`）。
+  3. `idc.generate_disasm_line(ea, 0)` 会自动把 `l32r` 字面量解析成 `; 0x2625A00`、
+     `; "字符串"`、`; -> off_XXXX`，比 `objdump` 好用得多。
+  4. 参数传递按 Xtensa 窗口 ABI：`call8` 之后 callee 的 `a2..a7` = caller 的 `a10..a15`，
+     第 7 个及以后参数在 caller 的 `sp+0`、`sp+4`…。
+- 踩坑：`ida_xref.get_first_dref_to` 命中的常是**字面量池条目本身**（`off_XXXX`），
+  需要再取一次 dref 才拿到真正使用它的代码地址。
 
 ---
 
@@ -183,22 +244,21 @@ ESP32-S3 上这些引脚**不能**用作显示/背光/按键输出：
 
 ---
 
-## 7. 当前分析状态与卡点
+## 7. 分析状态（已解除卡点）
 
-**已完成**：段表还原、字符串与锚点定位、ELF 重建脚本、`PowerManager` 所在函数定位
-（`0x420195c3`）、VB6824 在 IDF 6.1 上的编译链接验证（见
-`backups/menghua-s3-wifi/VB6824-IDF6-验证记录.md`）。
+**已完成**：段表还原、字符串与锚点定位、ELF 重建脚本、`PowerManager` 所在函数定位、
+**§1 引脚表全部提取完毕**（IDA Pro 9.5 + `rebuild_elf.py` 生成的 ELF，按 ELF 直接加载，
+自动分析出 7809 函数 / 5361 符号，`proc = XTENSA`）。
 
-**卡点**：构建机上没有可用的 Xtensa 反汇编器——
-- `apt` 的 radare2 只有 5.5.0，**不带 xtensa 插件**（报 `asm.arch: cannot find (xtensa)`，回退成 x86 解码，结果不可用）
-- 想从源码编译新版 radare2，但构建机到 GitHub 的 `git clone` / `curl` 被重置（`Recv failure: Connection reset by peer`）
-- GNU `xtensa-esp32s3-elf-objdump` 可用且解码正确，但**线性扫描在字面量池处会失步**，
-  整段反汇编不可靠；且它没有交叉引用能力
-- 自己写的 L32R 扫描器（`tools/l32r_scan.py`）能命中「字面量直接等于目标」的情况，
-  但编译器把常量合并为「基址 + addi」时只能部分覆盖
+**原卡点及结论**：当时构建机上没有可用的 Xtensa 反汇编器——
+- `apt` 的 radare2 5.5.0 不带 xtensa 插件（回退成 x86 解码）
+- 从源码编译 radare2 时到 GitHub 的 `git clone` / `curl` 被重置
+- `xtensa-esp32s3-elf-objdump` 线性扫描在字面量池处失步，且无交叉引用
+- 自写的 `tools/l32r_scan.py` 只能覆盖「字面量直接等于目标」的情况
 
-**这正是建议改用 IDA 的原因**：IDA 是递归下降 + 完整交叉引用，且原生支持 Xtensa，
-上述问题都不存在。
+**结论：改用 IDA 后全部解决**（递归下降 + 完整交叉引用 + 原生 Xtensa），
+且不需要 Hex-Rays：断言串签名 + 栈结构体落位 + 窗口 ABI 足够还原所有实参
+（方法见 §5「IDA 小技巧」）。此卡点作废。
 
 ---
 

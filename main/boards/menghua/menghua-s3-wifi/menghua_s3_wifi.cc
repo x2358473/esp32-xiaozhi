@@ -14,6 +14,8 @@
 
 // 防止再次踩坑：ESP32-S3 上 GPIO19/20 是 USB D-/D+，GPIO43/44 是 UART0 控制台。
 // 把其中任何一个配成显示/背光输出，都会让串口和 USB 下载通道失效（曾因此丢失 COM 口）。
+// 注：原厂固件把 43/44 给了 ML307 模组（UART2），所以原厂 UART0 控制台本来就不可用，
+// 日志走 USB-Serial-JTAG；本板不要在别处再复用 43/44。
 #define MENGHUA_PIN_FORBIDDEN(p) \
     ((p) == 19 || (p) == 20 || (p) == 43 || (p) == 44)
 static_assert(!MENGHUA_PIN_FORBIDDEN(DISPLAY_SDA), "DISPLAY_SDA must not be a USB/console pin");
@@ -24,8 +26,9 @@ static_assert(!MENGHUA_PIN_FORBIDDEN(DISPLAY_CS), "DISPLAY_CS must not be a USB/
 static_assert(!MENGHUA_PIN_FORBIDDEN(DISPLAY_BACKLIGHT_PIN), "DISPLAY_BACKLIGHT_PIN must not be a USB/console pin");
 
 // 白日梦话 S3（menghua-s3-wifi）板级定义。
-// 显示：ST7789 @ SPI3（与设备原厂固件一致）；音频暂用 NoAudioCodec 占位，
-// 待 VB6824 UART 引脚确认后替换。引脚为第一组候选，见 config.h 注释。
+// 显示：ST7789 @ SPI3，引脚/几何/时序均取自原厂固件反汇编（见 REVERSE-ENGINEERING.md §1）。
+// 音频暂用 NoAudioCodec 占位；VB6824 已确认挂 UART1（GPIO9/GPIO10, 2 Mbps），
+// 驱动移植为第二阶段工作。
 class MenghuaS3Wifi : public WifiBoard {
 private:
     Button boot_button_;
@@ -50,8 +53,8 @@ private:
         esp_lcd_panel_io_spi_config_t io_config = {};
         io_config.cs_gpio_num = DISPLAY_CS;
         io_config.dc_gpio_num = DISPLAY_DC;
-        io_config.spi_mode = 3;
-        io_config.pclk_hz = 80 * 1000 * 1000;
+        io_config.spi_mode = 0;
+        io_config.pclk_hz = 40 * 1000 * 1000;
         io_config.trans_queue_depth = 10;
         io_config.lcd_cmd_bits = 8;
         io_config.lcd_param_bits = 8;
@@ -65,9 +68,9 @@ private:
         ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel));
         ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
         ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
+        ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, true));
         ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY));
         ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
-        ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, true));
 
         display_ = new SpiLcdDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                      DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X,
