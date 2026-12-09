@@ -50,7 +50,7 @@ IDA 9.5 的 Xtensa Hex-Rays（F5）不可用，全程用「反汇编 + 交叉引
 | 电源管理 GPIO 1 | `PowerManager(gpio1, ...)` | **GPIO12** | `new PowerManager(0xC, 0xB, 690, 541, nullptr)`，`gpio_config(mode=INPUT)` |
 | 电源管理 GPIO 2 | `PowerManager(..., gpio2, ...)` | **GPIO11** | 同上 |
 | 电池 ADC 通道 | `PowerManager(..., adc_channel)` | **ADC_UNIT_2 / ADC2_CH0** | `gpio>10 ⇒ (unit=ADC2, ch=gpio-11)`；GPIO11→ch0 |
-| 电池电压区间 | `PowerManager(..., vmin, vmax)` 两个 int | **vmin=541 / vmax=690**（mV） | ctor 存 this+0x54=541、this+0x50=690；`CheckBattery()` 6 点表起始 541，步长 ≈24，`≥661→100%` |
+| 电池电压区间 | `PowerManager(..., vmax, vmin)` 两个 int | **vmax=690 / vmin=541** | ctor 存 this+0x50=690、this+0x54=541。**注意：这两个值只喂给「<541 判 0%」这条走不到的分支，不决定百分比**——百分比看 **§18** 那张 6 点表（1950…2350 mV）。本节早先写的「表起始 541、步长 24、≥661→100%」是误读，已作废。 |
 
 补充确认（不在上表但影响显示正确性，务必一并写入）：
 
@@ -291,8 +291,9 @@ ESP32-S3 上这些引脚**不能**用作显示/背光/按键输出：
 
 ## 9. 参考
 
-- 板级代码（本仓库，已建好骨架、编译通过，仅缺引脚）：
-  `main/boards/menghua/menghua-s3-wifi/{config.h, config.json, menghua_s3_wifi.cc}`
+- 板级代码：`main/boards/menghua/menghua-s3-wifi/{config.h, config.json, menghua_s3_wifi.cc}`
+- 电源域实现：`main/boards/menghua/menghua-s3-wifi/menghua_power.h`（原厂 `PowerManager` 等价物，见 §18）
+- 逆向工具脚本：`main/boards/menghua/menghua-s3-wifi/tools/{dec.sh, mcp-serve.sh, mcp_ghidra_backend.py, mcp_ida_rpc.py}`（见 §17）
 - 上游同源代码：https://github.com/SmartArduino/DOIT_AI
   （`main/boards/doit-ai-01-kit-lcd`、`doit-ai-02-kit-lcd` 为 VB6824 + 240×240 ST7789 参考板）
 - VB6824 在 IDF 6.1 的适配记录：`backups/menghua-s3-wifi/VB6824-IDF6-验证记录.md`
@@ -665,3 +666,512 @@ I (45268) Application: << 好，再换一个！
 
 `listening ↔ speaking` 连续多轮切换、`decoded 1100 frames`、零崩溃 —— 通过。
 中文界面显示正常、双击切 AEC、三击进配网均已人工确认。
+
+---
+
+## 17. 逆向工具链现状（2026-12-09 复检，IDA + Ghidra 双开）
+
+上一节（§11）写的是「Ghidra headless 一把梭」。实际复检发现：**现在两个工具都能以 MCP 方式接到
+DSH 里，互相对账最省时间**。本节记录本机实测可用的组合，别再重踩一遍。
+
+### 17.1 本机装了哪些
+
+| 组件 | 位置 / 版本 | 状态 |
+|---|---|---|
+| Ghidra | `/Applications/ghidra_12.2_PUBLIC`（Xtensa 处理器模块自带 `xtensa_le.sla`） | ✅ |
+| GhidraMCP 扩展 | `~/Library/ghidra/ghidra_12.2_PUBLIC/Extensions/GhidraMCP`（jar 在 `lib/GhidraMCP.jar`） | ✅ 已装好 |
+| ghidra-mcp 客户端 | `~/.dsh/ghidra-mcp-venv/bin/ghidra-mcp` (2.0.0, pyghidra) | ✅ DSH 的 `mcp-ghidra` 已接 |
+| IDA Pro | `/Applications/IDA Professional 9.5.app`（含 idalib） | ✅ |
+| ida-pro-mcp | 同一个 venv，`ida-pro-mcp` 1.4.0 | ✅ 插件已装到 `~/.idapro/plugins/mcp-plugin.py` |
+| JDK | `/opt/homebrew/opt/openjdk@21`（Ghidra 12 要 21+） | ✅ 但不在 PATH 里，脚本里自己找 |
+
+两个工具的定位（别搞混）：
+
+- **Ghidra 有反编译**，Xtensa 直接吃，自动分析约 40 秒，`menghua-app.elf` 出 **10454** 个函数。
+  读「音频链路 / 协议搬运 / 定时器」这类逻辑必须用它。
+- **IDA 没有 Xtensa 的 Hex-Rays**（§11 已论证）。IDA 的价值是 **反汇编 + 交叉引用 + 栈帧**：
+  核对 `call8` 前的 `a10..a15` 实参、看 `s32i.n` 的结构体落位、`X` 追断言串，
+  比 Ghidra 的窗口 ABI 处理更靠得住（Ghidra 会给 `extraout_a3`）。函数数 **7809**。
+  两边函数数不同是因为 Ghidra 把字面量池后面的代码块也切成了函数。
+
+### 17.2 一键起后端（无 GUI）
+
+```sh
+cd main/boards/menghua/menghua-s3-wifi/tools
+./mcp-serve.sh status          # 看 8080 / 13337
+./mcp-serve.sh start           # 两个都起
+./mcp-serve.sh start ghidra    # 只起 GhidraMCP 后端(8080)
+./mcp-serve.sh start ida       # 只起 IDA RPC(13337)
+./mcp-serve.sh stop
+```
+
+- `mcp_ghidra_backend.py`：pyghidra 载入 ELF → 分析 → `HeadlessBackend.start(program, 8080)`。
+  工程落在 `~/ghidra-projects/menghua`，第二次起秒开（复用已分析的数据库）。
+- `mcp_ida_rpc.py`：idalib 载入 ELF → 把 `ida-pro-mcp` 插件的 JSON-RPC 服务跑在 13337。
+  数据库落在 ELF 同目录（`menghua-app.elf.id0/.id1/.nam`），第二次 1 秒开。
+
+### 17.3 四个必踩的坑（都已绕过，改脚本时别改回去）
+
+1. **`JAVA_HOME` 不在 PATH**：pyghidra 报 `Java was not found in PATH or JAVA_HOME`。
+   两个脚本和 `dec.sh` 都会自己去 `/opt/homebrew/opt/openjdk@21` 找。
+2. **Ghidra 工程路径不能带点开头的目录**：`ProjectLocator` 直接抛
+   `Path element starting with '.' is not permitted`，所以工程放 `~/ghidra-projects/...`，
+   不能放 `~/.dsh/...`。
+3. **idalib 里 `execute_sync` 会死锁**：插件的读写包装都走 `ida_kernwin.execute_sync`，
+   而 idalib 没有消息泵。必须让 HTTP 服务跑在**主线程**（`httpd.serve_forever()`）而不是插件
+   默认的辅助线程，否则每个请求都挂死。
+4. **headless 下 `is_window_active()` 抛 `NotImplementedError`**：插件里 `except ImportError`
+   接不住（PyQt5 在无 GUI 时抛的是 NotImplementedError），`disassemble_function` 直接 500。
+   脚本里把 `mod.is_window_active` 打成 `lambda: False`。
+   另外插件把 `allow_reuse_address` 关了，杀进程后重启会 `Address already in use`，脚本里开回来。
+
+### 17.4 IDA RPC 的手工调用（不经 MCP 时）
+
+```sh
+curl -s -X POST http://127.0.0.1:13337/mcp -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"get_metadata","params":[]}'
+
+curl -s -X POST http://127.0.0.1:13337/mcp -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"disassemble_function","params":["0x42033994"]}'
+
+curl -s -X POST http://127.0.0.1:13337/mcp -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":3,"method":"list_functions","params":[0,5]}'
+```
+
+`disassemble_*` 能用，`decompile_*` 在 Xtensa 上必然失败 —— 不是配置问题。
+
+### 17.5 两边对账的用法
+
+同一个函数在两个工具里各看一遍，结论才敢写进 `config.h`。例：`0x42033994`
+（`VbAduioCodec::Initialize`，§13 的 ringbuffer 证据来源）：
+
+- Ghidra：直接读出 `xRingbufferCreate(400, 0)`、`xRingbufferCreate(5760, 2)`、
+  `FUN_420332a4(0x207, &{1}, 1)`、`__send_task` 的优先级 9。
+- IDA：`disassemble_function` 拿栈帧 + 指令，核对 `movi.n a3, 0x1680` 这类立即数，
+  确认 Ghidra 的常量不是自己推的。
+
+结论：**Ghidra 出假设，IDA 出证据**。
+
+---
+
+## 18. 电源域：自锁、电量、休眠与关机（2026-12-09 补挖）
+
+§1 只把 `PowerManager` 的构造实参抄了出来，电源域的**行为**一直没落地。这次用 Ghidra 反编译
+板级构造 `0x4202872C` 往外挖，挖出三件原厂有、我们之前完全没做的事。
+
+### 18.1 GPIO13 = 电源自锁（这是最要紧的一条）
+
+板级构造最前面三步（`0x420287B7`–`0x420287E5`，IDA 逐条对过）：
+
+```
+memcpy(&cfg, 0x3c5b6510, 0x18);   // gpio_config_t{ pin_bit_mask=1<<13, mode=OUTPUT(2),
+                                  //                 pull_up=ENABLE, pull_down=DISABLE, intr=0 }
+gpio_config(&cfg);                // 0x421158e0 的调用点，函数本体确认就是 gpio_set_level 同族实现
+gpio_set_level(0xD /*13*/, 1);    // 拉高 = 保持供电
+```
+
+关机时反过来拉低（`power_shutdown_timer` 回调 `0x42027520`，见 18.4）。
+我们的固件之前**从没碰过 GPIO13**，等于把自锁交给硬件默认值；现在按原厂顺序先配输出再拉高。
+如果哪天出现「拔掉按键就掉电」或「用一会儿自己断电」，先回来查这一脚。
+
+### 18.2 电量：ADC2 + 6 点表（顺手更正 §1 的一条错结论）
+
+`PowerManager::PowerManager` @`0x4202813C`（IDA 反汇编，Ghidra 在这段丢了控制流）：
+
+| 事实 | 值 | 出处 |
+|---|---|---|
+| ADC 单元 / 通道 | `ADC_UNIT_2` / `ADC_CHANNEL_0`（GPIO11，`gpio>10 ⇒ ch = gpio-11`） | `adc_oneshot_new_unit` / `config_channel` 实参 |
+| 衰减 / 位宽 | **12 dB / 12 bit** | 栈上 `adc_oneshot_chan_cfg_t{atten=3, bitwidth=0xC}` |
+| 校 准 | **曲线拟合，成功才用 mV**（`+0x5C` 标志、`+0x60` 句柄） | `adc_cali_create_scheme_curve_fitting` 分支 |
+| 平均窗口 | **3 个样本** | `+0x44 = 3` |
+| 刷新节奏 | **1 s** 定时器；窗口满后每 **60** 次才重算一次 | `esp_timer_start_periodic(1e6)`、`+0x40 = 0x3C` |
+| 充电检测 | `gpio_get_level(GPIO12)`，**高电平 = 充电中**，变化时回调上层 | `0x420280E0` 首条指令 + `+0x24` |
+
+> **⚠ 2026-12-09 更正：下表所在函数是死代码，从未执行过，详见 §18.6。以下两段仅作反汇编记录保留。**
+
+**百分比表**（`0x3c5b64e8`，6 组 `{u16 mV, u16 percent}`，`ReadBatteryAd` @`0x42027E6C` 里
+先 `memcpy` 到栈再逐段线性插值）：
+
+| mV（`adc_cali_raw_to_voltage` 输出） | 1950 | 2030 | 2110 | 2190 | 2270 | 2350 |
+|---|---|---|---|---|---|---|
+| 电量 % | 0 | 20 | 40 | 60 | 80 | 100 |
+
+**更正**：§1 早先写「vmin=541、vmax=690，6 点表起始 541、步长 ≈24、≥661→100%」是误读。
+541/690 确实被构造存进 `+0x54`/`+0x50`，但 `ReadBatteryAd` 只拿它们做了一个
+`(690-541)/6 ≈ 24` 的死计算和一条「< 541 判 0%」的分支 —— 正常电池电压（1950–2350 mV）
+根本走不到那条分支。真正决定百分比的是上表。
+
+### 18.3 实现（`menghua_power.h`，header-only）
+
+`MenghuaPowerMonitor(充电检测脚, ADC 单元, 通道)`：1 s 定时采样 → 3 点平均 →
+按上表插值 → `level()` / `charging()` / `pin_millivolts()`。板级 `GetBatteryLevel()` 已重写，
+`lvgl_display` 会周期性把它画进状态栏（低电还有弹窗）。
+
+每 60 s 打一条日志，直接就是实机标定数据：
+
+```
+I (…) MenghuaPower: battery 76%, 2181 mV (avg of 3, raw 2705), charging=0
+```
+
+**实机要确认的三件事**：① `mV` 是否落在 1950–2350（落在就说明表对；若整体偏移，按这条日志
+挪表即可，不用改代码结构）；② 插拔充电器时 `charging` 是否 1↔0 翻转；③ 状态栏电量图标是否出现。
+
+### 18.4 休眠与关机
+
+| 机制 | 原厂行为 | 我们的实现 |
+|---|---|---|
+| 空闲休眠 | `PowerSaveTimer(-1, 0x12C=300)`，回调全注册，`SetEnabled(true)`（构造 `0x4202885E`，IDA 实参 `a12=300, a13=-1`） | `PowerSaveTimer(-1, 300, 7200)` |
+| 休眠动作 | 未直接读到（被内联），按 repo 惯例做：屏幕省电 + 背光降到 10 | `Display::SetPowerSaveMode` + `Backlight::SetBrightness(10)` |
+| 关机 | `power_shutdown_timer` 1 s 周期（`+0x20C` 计数）：**未充电 7200 s** 或**充电中 1800 s** → `gpio_set_level(13, 0)` 断自锁 | `PowerSaveTimer(-1, 300, 7200)` 的 `OnShutdownRequest` → 拉低 GPIO13 |
+| 计时复位 | `+0x20C` 计数在别处清零（按键/唤醒） | 单击/双击/三击、VB6824 唤醒词回调里都调 `WakeUp()` |
+| 充电时 | 走 1800 s 那条（比未充电更短，像是"充满就断电"） | 简化：充电中**禁**休眠/关机（`SetEnabled(false)`） |
+
+7200 的出处：`DAT_42001fc8 = 0x1C1F = 7199`（判 `计数 <= 7199` 就返回，所以实际是第 7200 秒关机）；
+1800 是立即数 `0x708`。
+
+### 18.5 还没做的
+
+- 原厂 `PowerManager` 每 1 s 周期定时器（`+0x20C` 之外那个）读的是电池，我们用自己的 1 s 定时器等价替代，没做 60 s 降频优化。
+- 充电中 1800 s 关机这条没实现（`PowerSaveTimer` 只吃一档），要的话得自己起定时器，先看实机需不需要。
+- GPIO2 / GPIO4 两个按键仍然没有语义（§1 记的"疑为音量±"未验证），下一步挖 `0x42028845` 之后的 `Button` 回调注册点。
+
+---
+
+## 19. 三个按键到底干了什么（`InitializeButtons()` @0x4202833C）
+
+§1 记的「GPIO2/GPIO4 疑为音量±」这次结清了，而且比猜的细。
+
+### 19.1 怎么定位的
+
+板级构造 `0x4202872C` 里连建三个 `Button`（`this+0x30` / `+0xB8` / `+0x140`，每个 0x88 字节），
+紧接着调用 `FUN_4202833C(this)` —— 这个函数里一共 16 次回调注册（6 + 5 + 5），
+每次都是「构造一个捕获 `this` 的 `std::function` → 调 setter」。setter 的身份可以精确确定：
+
+| setter | 写入 `Button` 的偏移 | 注册给 iot_button 的事件号 | 语义 |
+|---|---|---|---|
+| `0x4202329C` | `+0x08` | **0** = `BUTTON_PRESS_DOWN` | `OnPressDown` |
+| `0x42023314` | `+0x18` | **1** = `BUTTON_PRESS_UP` | `OnPressUp` |
+| `0x4202338C` | `+0x28` | **7** = `BUTTON_LONG_PRESS_START` | `OnLongPress` |
+| `0x42023404` | `+0x38` | **4** = `BUTTON_SINGLE_CLICK` | `OnClick` |
+| `0x42023480` | `+0x48` | 5 = `BUTTON_DOUBLE_CLICK`（按偏移推，未逐条验） | `OnDoubleClick` |
+| `0x42023500(..., 3)` | 回调表 | 6 = `BUTTON_MULTIPLE_CLICK`，次数=3 | `OnMultipleClick(cb, 3)` |
+
+### 19.2 回调体（每个 lambda 的首地址都能在 `.irom0.text` 里对到）
+
+**GPIO0（BOOT）**
+
+| 触发 | lambda | 行为 |
+|---|---|---|
+| 按下 | `0x420278B0` | `board+0x1C8 = 1`；通知第 3 组事件 3 |
+| 抬起 | `0x42027880` | `board+0x1C8 = 0`；通知第 3 组事件 4 |
+| 单击 | `0x4202799C` | 重置关机计数 `+0x20C = 0`；通知；动 display 定时器；`FUN_4202C420()` |
+| 双击 | `0x42027BAC` | 同单击路径（另一处分支） |
+| 长按 | `0x420278E0` | 日志 **"long press boot"**；`+0x20C = 0`；通知第 3 组事件 2 |
+| 三连击 | `0x42027730` | 日志 **"3 click"**；`+0x20C = 0`；动 display；`FUN_4202C420()`；`*(board+0x20)==0` 时调 `*(*(board+0x1C))` 的虚函数槽 `+0x50` |
+
+**GPIO2 = 音量 +**
+
+| 触发 | lambda | 行为 |
+|---|---|---|
+| 按下 | `0x42029370` | `+0x1C9 = 1`；`esp_timer_get_time()` → `+0x1D0`（按下时刻，int64）；通知第 2 组事件 3；`FUN_42029284(board)` |
+| 抬起 | `0x42027CD4` | `+0x1C9 = 0`；通知第 2 组事件 4；**若 `+0x1E8 ≠ 0` 走录音回放测试**（见 19.4） |
+| 单击 | `0x42029AC4` | `+0x20C = 0`；通知事件 1；`FUN_42029828(board, 1)` → **音量 +10** |
+| 长按 | `0x42027924` | `+0x20C = 0`；**`SetOutputVolume(100)`**；提示 **「最大音量」**；通知事件 2 |
+| 双击 | `0x42027854` | `+0x20C = 0`；通知事件 1 |
+
+**GPIO4 = 音量 −**
+
+| 触发 | lambda | 行为 |
+|---|---|---|
+| 按下 | `0x42029330` | `+0x1CA = 1`；时间戳 → `+0x1D8`；通知第 1 组事件 3；`FUN_42029284(board)` |
+| 抬起 | `0x42027824` | `+0x1CA = 0`；通知第 1 组事件 4 |
+| 单击 | `0x420299FC` | `+0x20C = 0`；通知事件 1；`FUN_42029828(board, 0)` → **音量 −10** |
+| 长按 | `0x42027AA0` | `+0x20C = 0`；**`SetOutputVolume(0)`**（静音）；提示 **「已静音」** |
+| 双击 | `0x420277F8` | `+0x20C = 0`；通知事件 1 |
+
+`FUN_42029828(board, up)` 就是音量加减的实现：取 `board+0x204`（AudioCodec）的虚函数拿到 codec，
+读 `codec+0x20`（`output_volume_`），`up` 时 `min(v+10, 100)`，否则往下减，再走 codec 虚函数槽 `+8`
+（`SetOutputVolume`），最后用 `board+0x1EC`（display）把新音量打到界面上。
+
+### 19.3 字符串证据（都在 `.drom0` 0x3c1ea910 附近，ASCII/UTF-8 原样）
+
+```
+0x3c1ea8d0  "I (%lu) %s: 3 click"                ← GPIO0 三连击
+0x3c1ea8f0  "I (%lu) %s: long press boot"        ← GPIO0 长按
+0x3c1ea91c  "最大音量"                            ← GPIO2 长按
+0x3c1ea928  "已静音"                              ← GPIO4 长按
+0x3c1ea930  "I (%lu) %s: 结束录音，然后播放"       ← GPIO2 抬起后的录音回放
+0x3c1ea968  "RecordeTester"
+0x3c1ea8c8  "mengyu-s3"                          ← 日志 tag（不是 menghua，原厂 tag 就叫这个）
+```
+
+### 19.4 两条隐藏行为
+
+1. **所有按键都会重置空闲关机计数**：每个 lambda 的第一条（或前几条）指令都是
+   `s32i 0, board, 0x20C` —— 也就是 §18.4 那个 `power_shutdown_timer` 的秒计数。
+   所以原厂「2 小时不动就断电」是真·无操作 2 小时，按键/唤醒都会续命。
+   我们的移植已经在每个回调里调 `PowerSaveTimer::WakeUp()`，等价。
+2. **GPIO2 抬起还有一条录音回放调试路径**：`+0x1E8 ≠ 0` 时打印「结束录音，然后播放」，
+   并把 `+0x?` 里的 128 字节缓冲拷到 `RecordeTester` 对象，起一个叫 `recode_test_play` 的任务，
+   失败时打 `try to stop recorde`。`+0x1E8` 是哪个流程置的还没追（怀疑是 MCP/调试指令），
+   普通使用不会触发。
+
+### 19.5 还没解出来的（留给下次）
+
+- 那组「通知」的落点：`FUN_4203093C()` 返回一个全局对象，`+0`/`+4`/`+0x14` 三个槽各挂一个
+  函数指针（GPIO4→`+0`、GPIO2→`+4`、GPIO0→`+0x14`），调用前用 `FUN_4208FDF8(5000)` 上锁、
+  之后 `FUN_4208FE40` 解锁；事件值 `1`=点击 / `2`=长按 / `3`=按下 / `4`=抬起。
+  槽里到底是谁还没定（`0x4203093C` 依次读 `0x4200288c/90/94/98` 四个全局，找不到唯一写入点）。
+- GPIO0 单击/三连击最终落到 `Application` 的哪个动作（`FUN_4202C420` 只是个 `return *DAT != 0` 的判定）。
+
+### 19.6 本仓库的落地
+
+`config.h` 加了 `VOLUME_UP_BUTTON_GPIO`(GPIO2) / `VOLUME_DOWN_BUTTON_GPIO`(GPIO4) / `VOLUME_STEP=10`，
+板级 `InitializeButtons()` 里按上表实现：
+
+- GPIO2：单击 `+10`；长按 `SetOutputVolume(100)` + 聊天区提示「最大音量」
+- GPIO4：单击 `-10`；长按 `SetOutputVolume(0)`（本 repo 里 volume==0 就是静音，状态栏会出静音图标）+ 提示「已静音」
+- 两个键的每次触发都调 `WakeUp()` 重置空闲计时，对齐原厂 `+0x20C = 0`
+
+### 18.6 重大更正：原厂的电池读取是**死代码**
+
+实机刷上带 `MenghuaPowerMonitor` 的固件后，读到的是 `772 mV（raw 877）`，而按 §18.2 的原厂 6 点表
+（1950…2350）永远是 0%。回去逐条对 `PowerManager` 构造 `0x4202813C` 的机器码，发现原因：
+
+```
+420281bc: nsau  a9, a4          ; a4 = gpio2 (11)
+420281bf: movi  a8, 20
+420281c1: srli  a9, a9, 5
+420281c4: salt  a8, a8, a4      ; a8 = 20 + gpio
+420281c7: or    a3, a9, a8
+420281ca: bnez  a3, 0x42028339  ; ← 恒成立
+...
+42028339: retw.n                ; 构造函数就此返回
+```
+
+`a3 = (nsau(gpio)>>5) | (20 + gpio)`，对任何 `gpio`（含 `-1`，此时为 19）都非 0，所以
+**`0x420281CA` 之后的所有代码永远不执行**：`adc_oneshot_new_unit`、`adc_oneshot_config_channel`、
+`adc_cali_create_scheme_curve_fitting`、`esp_timer_create(CheckBattery)`、`esp_timer_start_periodic`
+—— 全部是死代码。旁证：Ghidra 里 `CheckBattery`（`0x420280E0`）的直接交叉引用数为 **0**
+（唯一引用来自死代码里 `l32r` 取的可调用地址）。
+
+**结论**：
+1. 原厂固件**从来没有真正读过电池**，`+0x34` 停在构造函数里写死的 **100**，
+   所以原厂 UI 的电量恒为满格（或干脆不显示）。
+2. §18.2 那张 6 点表、`vmax=690 / vmin=541`、以及据此推的「原厂口径 ≈ 我们 mV × 2.5」
+   **统统作废**——它们是没跑过的代码，不构成任何标定依据。本文件 §18.2 里 ÷2.5 的换算已撤销。
+3. 原厂真正跑过的只有两件：**GPIO13 电源自锁**（§18.1，构造里在死分支之前）和
+   **1 s 周期的 `power_shutdown_timer`**（板级构造里建的，`0x420289C6` 起，§18.4）。
+
+**因此电量必须自己标定**。现在的实现（`config.h`）：
+
+```c
+#define BATTERY_LEVEL_CALIBRATED 0   // 0 = 还没标定：不弹低电提示，只显示参考百分比
+#define BATTERY_MV_EMPTY 700         // 0%   对应的引脚 mV
+#define BATTERY_MV_FULL  900         // 100% 对应的引脚 mV
+```
+
+标定步骤（二选一）：
+
+1. 万用表量电池正负极电压 `Vbat`，同时看日志里的引脚 mV：分压比 `k = Vbat / mV`；
+   再按 1S 锂电 3.4 V(0%) / 4.2 V(100%) 换算成两个锚点，填进去、把 `BATTERY_LEVEL_CALIBRATED` 置 1。
+2. 没有万用表就记两个点：充满电时的 mV（=`BATTERY_MV_FULL`）、设备快要自动关机时的 mV
+   （=`BATTERY_MV_EMPTY`）。
+
+实机当前读数（2026-12-09，USB 供电、充电口未接）：
+
+```
+I (1227) MenghuaPower: first sample: 778 mV (raw 884) -> 39%, charging=0
+I (4227) MenghuaPower: sample[3]: 772 mV (raw 877), charging=0
+```
+
+读数在 772–778 mV、raw 877–884 之间稳定（不是悬空脚那种乱跳），说明 ADC 通路是通的；
+若分压比是 1/5，对应电池 ≈ 3.86 V（约半电）。**这只是推测，标定前不要当真。**
+
+### 18.7 顶栏图标（WiFi / 电池）为什么一直不显示，以及黑色主题
+
+这一节记录一次完整的排错：结论是**面板/驱动程序/LVGL 全都没问题，图标画在了外壳边框盖住的
+那条死带里**。写在这里是为了避免以后重复走同样的冤枉路。
+
+#### 18.7.1 官方项目是怎么画这两个图标的
+
+`main/display/lcd_display.cc` 只负责建 label，**真正的内容更新在
+`main/display/lvgl_display/lvgl_display.cc::LvglDisplay::UpdateStatusBar()`**：
+
+- 调用时机：`main/application.cc` 主循环每收到一次 `MAIN_EVENT_CLOCK_TICK`（1 s）调一次
+  `display->UpdateStatusBar()`；`Application::StartNetwork()` 之后还会补一次
+  `UpdateStatusBar(true)`。
+- 电池：`board.GetBatteryLevel(level, charging, discharging)` 返回 true 才画；
+  `charging` → `MATERIAL_SYMBOLS_BATTERY_ANDROID_FRAME_BOLT`，否则按 8 档
+  `FRAME_0/1/2/3/4/5/6/FULL` 取值（`level<=0→0`，`>=100→7`，其余 `1+(level-1)*6/99`）。
+- 网络：每 10 次 tick 算一次，`board.GetNetworkStateIcon()` 返回非空才画。
+  `WifiBoard` 的实现（`boards/common/wifi_board.cc:246`）：配网模式 → `WIFI`；
+  未连上 → `WIFI_OFF`；RSSI ≥ -65 → `WIFI`，≥ -75 → `WIFI_2_BAR`，否则 `WIFI_1_BAR`。
+- 写入方式：`lv_label_set_text(network_label_/battery_label_, icon)`，两个 label 的字体是
+  `BUILTIN_ICON_FONT`（本板 = `font_material_symbols_16_4`），颜色取
+  `lvgl_theme->text_color()`；有 `battery_icon_ / network_icon_` 两个指针缓存，值没变就不重写。
+- **`LcdDisplay` 没有重写 `UpdateStatusBar()`**，所以不要去 `lcd_display.cc` 里找更新逻辑。
+
+本板这两条链都是通的：`MenghuaS3Wifi : public WifiBoard` 拿到了
+`WifiBoard::GetNetworkStateIcon()`，并且重写了 `GetBatteryLevel()`。
+
+#### 18.7.2 当时观测到的现象（都来自实机，不是推测）
+
+在 `LvglDisplay::UpdateStatusBar()` 里临时加探针（`MGDIAG`），一次就把 LVGL 侧问清了：
+
+```
+W (757) MGDIAG: batt len=3 hex=[ef 89 95] cp=U+F255 font=0x3fcebbf0 lineh=16 | glyph=1 box=16x8 | objw=16 objh=16 | txtcolor=000000 opa=255
+W (757) MGDIAG: net  len=3 hex=[ee 98 be] cp=U+E63E font=0x3fcebbf0 lineh=16 | glyph=1 box=17x12 | objw=16 objh=16 | txtcolor=000000 opa=255
+```
+
+即：**文本已写入**（U+F255 = 满电、U+E63E = WiFi）、**字体就是图标字体**、`lv_font_get_glyph_dsc`
+`glyph=1`（字形存在）、`opa=255`、对象 16×16。字体文件 `font_material_symbols_16_4.c` 的生成参数里
+`-r` 范围同时包含 `0xe63e`（WiFi）和 `0xf24f-0xf257`（电池），也印证这一点。
+→ **LVGL 侧一切正确，问题在“这些像素有没有落到玻璃上”。**
+
+#### 18.7.3 有效的测量方法（值得复用）
+
+1. **必须建在 `lv_layer_top()` 上，而且必须在 `SetupUI()` 之后。**
+   早期把色块建在板级构造里（`SetupUI()` 之前），随后 `SetupUI()` 创建的全屏 `container_`
+   把它们整个盖住，所以“色块从来没出现”——这是方法错误，不是显示错误。
+   做法：`esp_timer_start_once(..., 5000ms)` 之后再建。
+2. 色块用**纯色 + 大间隔**（20×20，x = 0/24/132/240/264，y=100），这样手机照片里可以直接
+   按颜色分离像素、做拟合。
+3. 拿照片做**仿射拟合**（5 个已知 LVGL x + 同一行 y），得到
+   `photo_x = 3.994·lvgl_x + 59.5`（5 个点残差 < 2 px）。这条式子证明 **284 列全部上了玻璃，
+   水平方向没有裁切**——光凭眼睛看“左边的图标不见了”很容易误判成水平裁切。
+4. 再打一圈 2 px 边框 = LVGL `(0,0)-(283,239)`：四条边都在，但**只有底边贴着边壳，另外三条要
+   斜着看才看得见** → 说明 `284×240` 地址窗口是对的，只是**外壳/圆角把最外圈约 2–4 px 压掉了**。
+
+#### 18.7.4 结论与修法
+
+- 根因：基类 `top_bar_` 铺满 `LV_HOR_RES`，`pad_left = spacing(4) = 4`，于是 WiFi 图标落在
+  `x=8..23 / y=4..19`；电池在 `x=260..275`。这两个位置正好在**边框/圆角盖住的死带**里。
+  （顶栏另外还有 `pad_top = spacing(2) = 4`，把图标又往上顶了一格。）
+- 修法（`menghua_s3_wifi.cc` 里的 `MenghuaLcdDisplay : public SpiLcdDisplay`，只覆盖本板）：
+  ```c
+  void SetupUI() override {
+      current_theme_ = LvglThemeManager::GetInstance().GetTheme("dark");  // 见 18.8
+      SpiLcdDisplay::SetupUI();
+      lv_obj_set_style_pad_left(top_bar_,  DISPLAY_VISIBLE_MARGIN,  0);   // 34
+      lv_obj_set_style_pad_right(top_bar_, DISPLAY_VISIBLE_MARGIN,  0);
+      lv_obj_set_style_pad_top(top_bar_,   DISPLAY_TOP_BAR_PAD_TOP, 0);   // 10
+  }
+  ```
+  实测：两个图标完整可见。**注意 `SetupUI()` 是在建 UI 时直接读 `current_theme_`，所以主题
+  必须在调基类之前改；之后调 `SetTheme()` 只能改已存在的对象，来不及。**
+
+#### 18.7.5 走错过的方向（别再走）
+
+- **“首次全屏 flush 丢了”**：为了验证曾每 2 s `lv_obj_invalidate(lv_screen_active())` 强制整屏
+  重画，现象毫无变化 → flush 通路是好的，此路不通。（`esp_lcd_panel_draw_bitmap` 是按脏矩形
+  发的，时钟每分钟那一小块能上屏，就说明通道没问题。）
+- **“字体缺字形”**：断言前先查 `font_material_symbols_16_4.c` 生成参数里的 `-r` 范围，
+  别猜。终端打印私用区字形（U+E63E/U+F255）会显示成空白，看起来像“字符串是空的”，
+  要用 `hex=[..]` 打字节。
+- **`lv_display_set_offset()`**：`esp_lvgl_port` 的 flush 直接用 `area->x1/y1`，
+  **不读 `disp->offset_x/y`**，所以这条路无效；真要平移得用 `esp_lcd_panel_set_gap()`。
+- **`esp_lcd_panel_set_gap()` 也没用上**：它把参数直接加到 CASET/RASET 起始地址
+  （`esp_lcd_panel_st7789.c:209`，不在 swap 里做交换），本板 `swap_xy=1` 时语义是反的，
+  而且实测地址窗口本来就对，不需要。
+- **不要用“原厂也是白底/黑底”倒推可见区**：原厂底色（黑）与裁切无关，两件事别混在一起。
+
+### 18.8 默认黑色主题
+
+原厂是黑底。白底在这个机器上会把保护膜的双折射彩虹点全部照出来（用户实测），
+所以本板固定用 `dark` 主题：`LvglThemeManager::GetInstance().GetTheme("dark")`，
+背景 `0x000000`、文字/图标 `0xFFFFFF`。实现见 §18.7.4，写在 `MenghuaLcdDisplay::SetupUI()`
+里，早于基类 `SetupUI()`。
+
+> 备注：`LcdDisplay` 构造里本来会从 NVS 读 `Settings("display")` 的 `"theme"`（默认 `"light"`），
+> 本板这一行覆盖把它盖掉，属于板级行为，不改进公共代码。
+
+### 18.9 界面分层：顶栏 / 中间表情 / 底部四行字幕
+
+参照 `main/boards/waveshare/esp32-s3-touch-lcd-1.54`（240×240）那套布局。**它的实现不在板级
+代码里，而是两个 Kconfig 开关**，由板子的 `config.json` 追加：
+
+```json
+"CONFIG_USE_MULTILINE_CHAT_MESSAGE=y",
+"CONFIG_DISPLAY_COMPACT_CHAT_BAND=y"
+```
+
+- `USE_MULTILINE_CHAT_MESSAGE`：`bottom_bar_` 改成「按内容自适应高度、从底部往上长」，
+  `chat_message_label_` 用 `LV_LABEL_LONG_WRAP` 多行显示（否则是单行循环滚动）。
+- `DISPLAY_COMPACT_CHAT_BAND`：`emoji_box_` 从整屏居中改到顶栏下面，`bottom_bar_` 加上
+  `max_height`（`line_height*5 + pad*2`）并允许内部竖向滚动，长回复在带内滚动而不是往上顶。
+
+本板两个开关都开了（否则拿不到「溢出时自动滚到最新一行」那段逻辑），但**它的三个默认值都不
+合本机**，所以在 `MenghuaLcdDisplay::SetupUI()` 里覆盖：
+
+| 项 | 1.54 默认 | 本板 | 原因 |
+|---|---|---|---|
+| 表情位置 | `TOP_MID, line_height+spacing(6)` 贴顶栏 | 顶栏下沿与字幕带上沿的**正中** | 284×240 上贴顶栏显得头重 |
+| 字幕上限 | 5 行 | **4 行** | 用户要四行 |
+| 底部留白 | 0（贴死底边） | **14 px** | 白字贴边会照出保护膜反光 |
+
+实机自检（临时探针打完即删）确认的几何：
+
+```
+top_bar      (0,0)-(283,35)     284x36     # pad_top=16，图标 16 高
+status_label (36,16)-(248,38)  213x23      # 时钟与图标同一基线
+emoji_box    (110,49)-(173,112) 64x64      # 字形 30x30 居中
+bottom_bar   (0,126)-(283,239)  284x114    # 4 行封顶 = 4*23 + 8 + 14
+chat_label   (34,111)-(249,225) 216x115    # 被带裁到 4 行，已滚到最新行
+```
+
+**一个坑**：底边留白**不能**用 `lv_obj_align(bottom_bar_, BOTTOM_MID, 0, -N)` 表达——多行模式下
+`LcdDisplay::SetChatMessage()` 每次都会把 `bottom_bar_` 重新贴到 `BOTTOM_MID, 0, 0`，偏移会被
+抹掉。留白只能在 `bottom_bar_` 内部用 `pad_bottom` 表达（随重排一起走）。同理字幕左右留白用
+`pad_left/right` + `chat_message_label_` 的宽度（`width_ - 2*DISPLAY_VISIBLE_MARGIN`）。
+
+### 18.10 彩色表情：assets 分区与默认资源包
+
+现象：中间的表情是**黑白线条**（Material Symbols 字形），不是 QQ/微信那种彩色表情。
+
+原因不是字体也不是主题，而是**没有 assets 分区**：`LcdDisplay::SetEmotion()` 先查
+`current_theme_->emoji_collection()`，取到图片就用彩色 PNG（`emoji_image_`）；取不到才退回
+字形（`emoji_label_` + `noto emoji`/`material symbols` 字体）。而 `emoji_collection` 是
+`Assets::LvglStrategy::Apply()` 解析 assets 分区里的 `index.json` 装上去的；分区不存在时
+`Application::CheckAssetsVersion()` 直接返回，日志只有一行
+`W Application: Assets partition is disabled for board menghua-s3-wifi`。
+
+补法（三个地方，缺一不可）：
+
+1. **分区表**：`partitions/v1/16m_assets.csv`（新增，前六段与 `16m.csv` 完全一致，只在末尾加
+   `assets, data, spiffs, 0xD00000, 2M`）。`ota_0/ota_1` 偏移没动，OTA 兼容性不受影响。
+2. **资源包**：`DEFAULT_EMOJI_COLLECTION` 在 `main/CMakeLists.txt` 的
+   `CONFIG_BOARD_TYPE_MENGHUA_S3_WIFI` 分支里设为 `noto-color-emoji_64`（与
+   `DISPLAY_EMOJI_BOX=64` 对齐）。`CONFIG_FLASH_DEFAULT_ASSETS` 本来就是默认（非 emote 模式），
+   分区存在后构建会自动：
+   - 由 `scripts/build_default_assets.py` 打出 `build/generated_assets.bin`（~960 KB：20 个
+     彩色表情 PNG + `font_noto_sans_common_16_4`（868 KB，带逐字推送）+ `index.json`）；
+   - `esptool_py_flash_to_partition(flash "assets" ...)` 自动把它写进 `assets` 分区。
+3. **板级 config.json**：`CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/v1/16m_assets.csv"`。
+
+手动刷写（本项目一直跳 0x9000 保 WiFi 凭据）要带上分区表和资源包：
+
+```sh
+esptool --chip esp32s3 -p /dev/cu.usbmodem23101 -b 921600 \
+  write-flash 0x8000 build/partition_table/partition-table.bin \
+             0x100000 build/xiaozhi.bin \
+             0xd00000 build/generated_assets.bin
+```
+
+实机确认：
+
+```
+I (537) Assets: The assets map size is 960 KB (partition 2048 KB)
+I (657) Assets: Refreshing display theme...
+W (707) EmojiCollection: Emoji not found: robot_2      ← 集合里只有 20 个 QQ 风格表情，没有 robot_2
+probe emo: uses_image=1 img_hidden=0 img=(110,47)-(173,107)
+```
+
+`Emoji not found: robot_2` 是**预期**的：`Application::CheckAssetsVersion()` 本来就写了回退——
+`SetEmotion("robot_2")` 失败就 `SetEmotion("neutral")`，而 `neutral.png` 在包里。
+
+**副作用（重要）**：`assets.Apply()` 会先用 `SetTextFont()` 把文本字体换成
+`font_noto_sans_common_16_4`，它的 `line_height` 是 **25**（原 `font_noto_sans_basic_16_4` 是 23）。
+所以 §18.9 那套「4 行封顶」的几何必须在字体换过之后**再算一遍**，否则带高还是按 23 算的。
+实现上把几何抽成 `ApplyBoardLayout()`，在 `SetupUI()` 和 `SetEmojiCollection()` 里各调一次
+（后者正好是 `Assets::Apply()` 在挂完字体和表情集合后回调的接口），幂等、不依赖定时器。
