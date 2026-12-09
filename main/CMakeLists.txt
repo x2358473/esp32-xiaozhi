@@ -207,6 +207,9 @@ elseif(CONFIG_BOARD_TYPE_MENGHUA_S3_WIFI)
     set(BOARD_DIR "menghua/menghua-s3-wifi")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_16_4)
     set(BUILTIN_ICON_FONT font_material_symbols_16_4)
+    # 彩色表情（assets 分区里的 PNG，见 partitions/v1/16m_assets.csv）。
+    # 与 DISPLAY_EMOJI_BOX=64 对齐：表情图就是 64px。
+    set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
     # 本板音频走 VB6824 语音芯片（UART1 + 内部 ADC/DAC）。驱动源码与预编译库
     # 内联在 main/vendor/vb6824，仅选中该板时参与编译与链接。
     list(APPEND SOURCES "audio/codecs/vb6824_audio_codec.cc" "vendor/vb6824/vb6824.c")

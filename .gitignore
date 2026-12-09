@@ -18,3 +18,14 @@ main/mmap_generate_emoji.h
 *.bin
 mmap_generate_*.h
 .clangd
+
+# 逆向工程用的原厂固件与其 IDA 数据库（~55MB，不可复现，不入库）
+main/boards/menghua/menghua-app.elf
+main/boards/menghua/menghua-app.elf.id0
+main/boards/menghua/menghua-app.elf.id1
+main/boards/menghua/menghua-app.elf.nam
+main/boards/menghua/menghua-app.elf.til
+*.elf.id0
+*.elf.id1
+*.elf.nam
+*.elf.til

@@ -1,0 +1,11 @@
+# ESP-IDF Partition Table
+# menghua-s3-wifi：在 16m.csv 基础上补一个 assets 分区（彩色表情 / 常用汉字字体 / 语音模型）。
+# 前三段偏移与 partitions/v1/16m.csv 完全一致，ota_0 仍然在 0x100000，已有 OTA 槽位不受影响。
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,    0x4000,
+otadata,  data, ota,     0xd000,    0x2000,
+phy_init, data, phy,     0xf000,    0x1000,
+model,    data, spiffs,  0x10000,   0xF0000,
+ota_0,    app,  ota_0,   0x100000,  6M,
+ota_1,    app,  ota_1,   0x700000,  6M,
+assets,   data, spiffs,  0xD00000,  2M,
