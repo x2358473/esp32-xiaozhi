@@ -313,6 +313,9 @@ choice BOARD_TYPE
     config BOARD_TYPE_EDA_SUPER_BEAR
         bool "LCEDA Course Example EDA-Super-Bear (EDA 课程案例)"
         depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_MENGHUA_S3_WIFI
+        bool "Menghua S3 WiFi (白日梦话 S3)"
+        depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_EDA_TV_PRO
         bool "LCEDA Course Example EDA-TV-Pro (EDA 课程案例)"
         depends on IDF_TARGET_ESP32S3

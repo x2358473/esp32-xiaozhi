@@ -1,0 +1,13 @@
+{
+    "manufacturer": "menghua",
+    "type": "menghua-s3-wifi",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "menghua-s3-wifi",
+            "sdkconfig_append": [
+                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v1/16m.csv\""
+            ]
+        }
+    ]
+}
