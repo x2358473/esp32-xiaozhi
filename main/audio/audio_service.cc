@@ -17,9 +17,16 @@
         .self_delimited = false,                                                           \
     }
 
-#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
+/* 是否使用 AFE 引擎：既要求开启音频处理（CONFIG_USE_AUDIO_PROCESSOR），
+ * 又要求芯片本身跑得动 esp-sr AFE。像 VB6824 这类把唤醒/AEC 放在芯片里、
+ * 板级 sdkconfig 关掉音频处理的板子，必须退回到 LiteAudioEngine，
+ * 否则 AFE 内部代码被条件编译裁掉却仍被构造与 Feed，会出现野指针崩溃。 */
+#if CONFIG_USE_AUDIO_PROCESSOR && \
+    (CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31)
+#define USE_AFE_AUDIO_ENGINE 1
 #include "engines/afe_audio_engine.h"
 #else
+#define USE_AFE_AUDIO_ENGINE 0
 #include "engines/lite_audio_engine.h"
 #endif
 
@@ -79,7 +86,7 @@ void AudioService::Initialize(AudioCodec* codec) {
         }
     }
 
-#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
+#if USE_AFE_AUDIO_ENGINE
     audio_engine_ = std::make_unique<AfeAudioEngine>();
 #else
     audio_engine_ = std::make_unique<LiteAudioEngine>();
@@ -148,7 +155,9 @@ void AudioService::Start() {
             audio_service->AudioInputTask();
             vTaskDelete(NULL);
         },
-        "audio_input", 2048 * 2, this, 8, &audio_input_task_handle_);
+        // Opus 解码在 codec 的 Read() 里完成，需要比 AFE 路径更大的栈（原厂用
+        // 独立的 opus_codec 任务，栈 26624；这里解码落在 audio_input 上）。
+        "audio_input", 2048 * 8, this, 8, &audio_input_task_handle_);
 
     /* Start the audio output task */
     xTaskCreate(
@@ -157,7 +166,8 @@ void AudioService::Start() {
             audio_service->AudioOutputTask();
             vTaskDelete(NULL);
         },
-        "audio_output", 2048, this, 4, &audio_output_task_handle_);
+        // 输出侧含 24k->16k 重采样与 PCM 下发，2 KB 太紧。
+        "audio_output", 2048 * 2, this, 4, &audio_output_task_handle_);
 #endif
 
     /* Start the opus codec task */
@@ -669,7 +679,7 @@ void AudioService::EnableWakeWordDetection(bool enable) {
             xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
             return;
         }
-#if !(CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31)
+#if !USE_AFE_AUDIO_ENGINE
         auto* lite_engine = static_cast<LiteAudioEngine*>(audio_engine_.get());
         if (!lite_engine->RestoreWakeWordResources()) {
             xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
@@ -697,7 +707,7 @@ void AudioService::EnableWakeWordDetection(bool enable) {
 }
 
 void AudioService::ReleaseWakeWordResources() {
-#if !(CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31)
+#if !USE_AFE_AUDIO_ENGINE
     if (!audio_engine_initialized_) {
         return;
     }

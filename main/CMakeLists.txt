@@ -1029,8 +1029,11 @@ if(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_RLCD_4_2)
     list(APPEND INCLUDE_DIRS "boards/${BOARD_DIR}")
 endif()
 
-# Select one audio engine for each chip family
-if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4 OR CONFIG_IDF_TARGET_ESP32S31)
+# Select one audio engine for each chip family.
+# 与 audio_service.cc 的 USE_AFE_AUDIO_ENGINE 条件保持一致：板级关掉音频处理
+# （CONFIG_USE_AUDIO_PROCESSOR=n，例如唤醒/AEC 在 VB6824 里的板子）时选 Lite 引擎。
+if(CONFIG_USE_AUDIO_PROCESSOR AND
+   (CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4 OR CONFIG_IDF_TARGET_ESP32S31))
     list(APPEND SOURCES "audio/engines/afe_audio_engine.cc")
     list(APPEND SOURCES "audio/wake_words/custom_wake_word.cc")
     list(APPEND SOURCES "audio/wake_words/wake_word_audio_cache.cc")
