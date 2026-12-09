@@ -86,6 +86,16 @@ private:
             }
             app.ToggleChatState();
         });
+        // 对齐原厂固件手感：双击切 AEC，三击进 WiFi 配网。
+        // 本板 CONFIG_USE_DEVICE_AEC=n，device-side AEC 是空转，所以只能在
+        // 服务端 AEC 和关闭之间切换（SetAecMode 会主动关掉当前音频通道）。
+        boot_button_.OnMultipleClick([]() {
+            auto& app = Application::GetInstance();
+            app.SetAecMode(app.GetAecMode() == kAecOff ? kAecOnServerSide : kAecOff);
+        }, 2);
+        boot_button_.OnMultipleClick([this]() {
+            EnterWifiConfigMode();
+        }, 3);
     }
 
 public:

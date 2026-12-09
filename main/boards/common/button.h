@@ -7,6 +7,9 @@
 #include <button_adc.h>
 #include <button_gpio.h>
 #include <functional>
+#include <memory>
+#include <utility>
+#include <vector>
 
 class Button {
 public:
@@ -30,7 +33,9 @@ protected:
     std::function<void()> on_long_press_;
     std::function<void()> on_click_;
     std::function<void()> on_double_click_;
-    std::function<void()> on_multiple_click_;
+    // 每种连击次数各存一个回调：iot_button 的 BUTTON_MULTIPLE_CLICK 会按
+    // clicks 分别注册，用一个槽位会被后注册的覆盖掉。
+    std::vector<std::unique_ptr<std::pair<uint8_t, std::function<void()>>>> multiple_click_callbacks_;
 };
 
 #if CONFIG_SOC_ADC_SUPPORTED

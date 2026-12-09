@@ -110,16 +110,18 @@ void Button::OnMultipleClick(std::function<void()> callback, uint8_t click_count
     if (button_handle_ == nullptr) {
         return;
     }
-    on_multiple_click_ = callback;
+    multiple_click_callbacks_.push_back(
+        std::make_unique<std::pair<uint8_t, std::function<void()>>>(click_count, std::move(callback)));
+    auto* entry = multiple_click_callbacks_.back().get();
     button_event_args_t event_args = {
         .multiple_clicks = {
             .clicks = click_count
         }
     };
     iot_button_register_cb(button_handle_, BUTTON_MULTIPLE_CLICK, &event_args, [](void* handle, void* usr_data) {
-        Button* button = static_cast<Button*>(usr_data);
-        if (button->on_multiple_click_) {
-            button->on_multiple_click_();
+        auto* entry = static_cast<std::pair<uint8_t, std::function<void()>>*>(usr_data);
+        if (entry->second) {
+            entry->second();
         }
-    }, this);
+    }, entry);
 }
