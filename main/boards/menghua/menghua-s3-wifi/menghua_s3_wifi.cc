@@ -5,7 +5,7 @@
 #include "application.h"
 #include "backlight.h"
 #include "button.h"
-#include "codecs/no_audio_codec.h"
+#include "codecs/vb6824_audio_codec.h"
 #include "config.h"
 #include "display/lcd_display.h"
 #include "wifi_board.h"
@@ -27,8 +27,8 @@ static_assert(!MENGHUA_PIN_FORBIDDEN(DISPLAY_BACKLIGHT_PIN), "DISPLAY_BACKLIGHT_
 
 // 白日梦话 S3（menghua-s3-wifi）板级定义。
 // 显示：ST7789 @ SPI3，引脚/几何/时序均取自原厂固件反汇编（见 REVERSE-ENGINEERING.md §1）。
-// 音频暂用 NoAudioCodec 占位；VB6824 已确认挂 UART1（GPIO9/GPIO10, 2 Mbps），
-// 驱动移植为第二阶段工作。
+// 音频：VB6824 语音芯片，UART1（GPIO9 TX / GPIO10 RX，2 Mbps），PCM 16 kHz 单声道；
+// 麦克风/喇叭接在 VB6824 上，ESP32 侧不占用 I2S。
 class MenghuaS3Wifi : public WifiBoard {
 private:
     Button boot_button_;
@@ -94,10 +94,16 @@ public:
         InitializeDisplay();
         InitializeButtons();
         GetBacklight()->SetBrightness(100);
+
+        // VB6824 自己完成离线唤醒，唤醒词经 UART 上报；这里转交给应用层。
+        auto* codec = static_cast<Vb6824AudioCodec*>(GetAudioCodec());
+        codec->OnWakeUp([](std::string word) {
+            Application::GetInstance().WakeWordInvoke(word);
+        });
     }
 
     virtual AudioCodec* GetAudioCodec() override {
-        static NoAudioCodec audio_codec;
+        static Vb6824AudioCodec audio_codec(AUDIO_CODEC_UART_TX_PIN, AUDIO_CODEC_UART_RX_PIN);
         return &audio_codec;
     }
 

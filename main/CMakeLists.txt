@@ -207,6 +207,10 @@ elseif(CONFIG_BOARD_TYPE_MENGHUA_S3_WIFI)
     set(BOARD_DIR "menghua/menghua-s3-wifi")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_16_4)
     set(BUILTIN_ICON_FONT font_material_symbols_16_4)
+    # 本板音频走 VB6824 语音芯片（UART1 + 内部 ADC/DAC）。驱动源码与预编译库
+    # 内联在 main/vendor/vb6824，仅选中该板时参与编译与链接。
+    list(APPEND SOURCES "audio/codecs/vb6824_audio_codec.cc" "vendor/vb6824/vb6824.c")
+    list(APPEND INCLUDE_DIRS "vendor/vb6824")
 elseif(CONFIG_BOARD_TYPE_MAGICLICK_S3_2P4)
     set(BOARD_DIR "magiclick/2p4")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_16_4)
@@ -1247,6 +1251,10 @@ endif()
 if(IDF_TARGET STREQUAL "esp32s3")
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA esp_driver_usb_serial_jtag)
 endif()
+# 白日梦话 S3 的音频走 VB6824 语音芯片：驱动为源码 + 预编译语音引擎库（内联在 main/vendor）。
+if(CONFIG_BOARD_TYPE_MENGHUA_S3_WIFI)
+    list(APPEND MAIN_PRIV_REQUIRES_EXTRA esp_ringbuf)
+endif()
 idf_component_register(SRCS ${SOURCES}
                     EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
@@ -1278,6 +1286,20 @@ idf_component_register(SRCS ${SOURCES}
                         xiaozhi-fonts
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )
+
+# VB6824 的语音引擎是厂商闭源预编译库（无 IDF 6 版本，实测 idf5.5 版可在 IDF 6.1 链接）。
+# 交叉编译参数由 CMake 统一提供，Kconfig 选项用编译宏固定为本板需要的取值。
+if(CONFIG_BOARD_TYPE_MENGHUA_S3_WIFI)
+    add_prebuilt_library(vb6824_vbota "${CMAKE_CURRENT_SOURCE_DIR}/vendor/vb6824/libesp32s3.a")
+    target_link_libraries(${COMPONENT_LIB} PRIVATE vb6824_vbota)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE
+        CONFIG_VB6824_UART_PORT=1
+        CONFIG_VB6824_TYPE_OPUS_16K_20MS_PCM_16K=1
+        CONFIG_VB6824_UART_TASK_STACK_SIZE=4096
+        CONFIG_VB6824_SEND_USE_TASK=1
+        CONFIG_VB6824_SEND_TASK_STACK_SIZE=2048
+    )
+endif()
 
 # Keep project-owned C++ on GNU C++23. ESP-IDF 6 may default to a newer
 # dialect; pin the baseline so main/ does not depend on it.
