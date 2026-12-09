@@ -511,7 +511,7 @@ public:
     static constexpr uint8_t kRegCurrent = 0x0C;
     static constexpr uint8_t kRegStateOfCharge = 0x2C;
     static constexpr uint8_t kRegAverageCurrent = 0x14;
-    static constexpr int kChargingCurrentMa = 30;
+    static constexpr int kChargingHoldCurrentMa = 5;
     static constexpr uint16_t kBatteryStatusDsg = BIT0;
 
     Charge(i2c_master_bus_handle_t i2c_bus, uint8_t addr) : I2cDevice(i2c_bus, addr) {}
@@ -551,7 +551,10 @@ public:
         if (gauge_disabled_) {
             return false;
         }
-        uint16_t level, status, average, current, voltage;
+        uint16_t level, status, voltage;
+        // AverageCurrent/Current are still read (and discarded) so the gauge's
+        // read sequence stays identical to the validated one.
+        uint16_t average = 0, current = 0;
         if (!ReadWord(kRegStateOfCharge, level) || !ReadWord(kRegBatteryStatus, status) ||
             !ReadWord(kRegAverageCurrent, average) || !ReadWord(kRegCurrent, current) ||
             !ReadWord(kRegVoltage, voltage) || level > 100 || voltage < 2000 || voltage > 5000) {
@@ -564,9 +567,11 @@ public:
         level_ = level;
         voltage_mv_ = voltage;
         discharging_ = (status & kBatteryStatusDsg) != 0;
-        // Current is a fallback: AverageCurrent can lag charger insertion.
-        charging_ = !discharging_ || static_cast<int16_t>(average) > kChargingCurrentMa ||
-                    static_cast<int16_t>(current) > kChargingCurrentMa;
+        // Charging is evidenced by DSG being clear plus net positive AverageCurrent.
+        // Even a full battery on the charger sees the charge IC's maintenance current
+        // (+2~10mA), while unplugged batteries always show net outflow (system load),
+        // so a low signed threshold detects unplugging immediately at 100% SOC.
+        charging_ = !discharging_ && static_cast<int16_t>(average) > kChargingHoldCurrentMa;
         sample_at_ms_ = esp_timer_get_time() / 1000;
         sample_valid_ = true;
         return true;
