@@ -1027,8 +1027,10 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     }
 
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
-#if CONFIG_SEND_WAKE_WORD_DATA
-    // Encode and send the wake word data to the server
+#if CONFIG_SEND_WAKE_WORD_DATA || CONFIG_WAKE_WORD_IN_CODEC
+    // 芯片内唤醒（VB6824 等）没有本地录制的唤醒词音频，PopWakeWordPacket() 会是空的，
+    // 但唤醒词文本必须发给服务端（listen/detect）——服务端据此决定要不要先回一句问候。
+    // 否则设备只会播本地 popup「咚」，然后干等用户开口。
     while (auto packet = audio_service_.PopWakeWordPacket()) {
         protocol_->SendAudio(std::move(packet));
     }

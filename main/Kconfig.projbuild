@@ -1066,6 +1066,16 @@ config SEND_WAKE_WORD_DATA
     help
         Send wake word data to the server as the first message of the conversation and wait for response
 
+config WAKE_WORD_IN_CODEC
+    bool "Wake word runs inside the audio codec"
+    default n
+    help
+        Boards whose wake word engine lives in an external codec (VB6824 and
+        similar) never register a local wake word engine, so
+        CONFIG_SEND_WAKE_WORD_DATA stays unavailable even though the wake word
+        still has to be announced to the server. Enable this to send the wake
+        word text as listen/detect without any local wake word audio.
+
 config WAKE_WORD_DETECTION_IN_LISTENING
     bool "Enable Wake Word Detection in Listening Mode"
     default n
@@ -1106,6 +1116,25 @@ config USE_SERVER_AEC
     depends on USE_AUDIO_PROCESSOR
     help
         To work perperly, server-side AEC requires server support
+
+config AUDIO_LITE_INPUT_TASK_STACK_SIZE
+    int "Audio input task stack size without AFE (bytes)"
+    range 2048 65536
+    default 4096
+    help
+        Stack of the audio_input task when CONFIG_USE_AUDIO_PROCESSOR is off.
+        A board whose codec decodes Opus inside Read() does that decoding on this
+        task, and 4 KB is not enough for it; such a board raises this value from
+        its own config.json. Boards that keep the default must not be charged
+        for a stack only one codec needs.
+
+config AUDIO_LITE_OUTPUT_TASK_STACK_SIZE
+    int "Audio output task stack size without AFE (bytes)"
+    range 1024 65536
+    default 2048
+    help
+        Stack of the audio_output task when CONFIG_USE_AUDIO_PROCESSOR is off.
+        Raise it from a board's config.json when the output path also resamples.
 
 config USE_AUDIO_DEBUGGER
     bool "Enable Audio Debugger"

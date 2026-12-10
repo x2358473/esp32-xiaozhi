@@ -155,9 +155,11 @@ void AudioService::Start() {
             audio_service->AudioInputTask();
             vTaskDelete(NULL);
         },
-        // Opus 解码在 codec 的 Read() 里完成，需要比 AFE 路径更大的栈（原厂用
-        // 独立的 opus_codec 任务，栈 26624；这里解码落在 audio_input 上）。
-        "audio_input", 2048 * 8, this, 8, &audio_input_task_handle_);
+        // 解码落在 audio_input 上的板子（codec 的 Read() 里做 Opus 解码）要自己放大
+        // 这个栈：原厂把它放在独立的 opus_codec 任务（26624 B）。默认保持 4 KB，
+        // 免得给 esp32/c3/c5/c6 那些同样走这个分支的小板白加内存。
+        "audio_input", CONFIG_AUDIO_LITE_INPUT_TASK_STACK_SIZE, this, 8,
+        &audio_input_task_handle_);
 
     /* Start the audio output task */
     xTaskCreate(
@@ -166,8 +168,9 @@ void AudioService::Start() {
             audio_service->AudioOutputTask();
             vTaskDelete(NULL);
         },
-        // 输出侧含 24k->16k 重采样与 PCM 下发，2 KB 太紧。
-        "audio_output", 2048 * 2, this, 4, &audio_output_task_handle_);
+        // 输出侧含重采样与 PCM 下发，2 KB 太紧的板子同样用 Kconfig 放大。
+        "audio_output", CONFIG_AUDIO_LITE_OUTPUT_TASK_STACK_SIZE, this, 4,
+        &audio_output_task_handle_);
 #endif
 
     /* Start the opus codec task */
