@@ -11,7 +11,10 @@
                 "CONFIG_USE_DEVICE_AEC=n",
                 "CONFIG_USE_SERVER_AEC=y",
                 "CONFIG_USE_MULTILINE_CHAT_MESSAGE=y",
-                "CONFIG_DISPLAY_COMPACT_CHAT_BAND=y"
+                "CONFIG_DISPLAY_COMPACT_CHAT_BAND=y",
+                "CONFIG_AUDIO_LITE_INPUT_TASK_STACK_SIZE=16384",
+                "CONFIG_AUDIO_LITE_OUTPUT_TASK_STACK_SIZE=4096",
+                "CONFIG_WAKE_WORD_IN_CODEC=y"
             ]
         }
     ]

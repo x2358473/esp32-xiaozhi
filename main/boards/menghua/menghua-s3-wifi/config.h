@@ -83,22 +83,64 @@
 #define BATTERY_ADC_CHANNEL ADC_CHANNEL_0
 #define BATTERY_VMAX_MV 690
 #define BATTERY_VMIN_MV 541
-// 原厂语义是「高电平 = 充电中」（0x420280E0）；实机插拔若发现相反，这里改 1。
+// 原厂语义是「高电平 = 充电中」（0x420280E0）。2026-12-10 实测：插着 USB 读到 chg=0
+// （即 GPIO12=0），但同一时刻电池仍是满的读数、拔线后设备直接断电 —— 说明"插着 USB"
+// 并不等于"在充电"，无法据此判定极性。**保持原厂语义不变**，等确认充电是否真的发生
+// （插墙充 1 小时后再看电池电压）再决定要不要改成 1。
 #define BATTERY_CHARGING_ACTIVE_LOW 0
 
 // 重要：原厂 PowerManager 的电池读取整段是**死代码**（0x420281CA 那条 bnez 恒成立，
 // 直接 retw，ADC/校准/定时器全没跑），所以原厂固件从来没真读过电池，电量恒为 100%。
-// 见 REVERSE-ENGINEERING.md §18.6。我们的读数是真值，但**分压比未知**，标定前不要当真：
-//   BATTERY_LEVEL_CALIBRATED=0 → 不弹低电提示，只按下面的锚点算个参考值
-// 标定方法：万用表量电池电压，或充满/放空各记一次 mV，然后填下面两个锚点并置 1。
-#define BATTERY_LEVEL_CALIBRATED 0
-#define BATTERY_MV_EMPTY 700  // 0%   对应引脚 mV（实测 772 mV 时约为 3.8V/1.2 倍余量待定）
-#define BATTERY_MV_FULL 900   // 100% 对应引脚 mV
+// 见 REVERSE-ENGINEERING.md §18.6。
+//
+// 2026-12-10 实机标定（12 dB + curve fitting 之后的引脚 mV）。这台机器的供电结构：
+//   底部磁吸只给 VCC/GND（充电用），USB 是主板上独立的 SH1.0 调试口，两路分开。
+//   ADC 分压点在**系统电源轨**上，不是独立的电池采样脚，所以：
+//     USB 插着 → 读到的是 VBUS；用电池 → 读到的是电池电压。
+//
+// 实测两组数据：
+//   USB 插着  ：822~823 mV（raw 935~937）  → VBUS 5.00 V / 0.822 V ⇒ 分压比 6.08
+//   电池开机  ：676~691 mV（raw 764~783）  → 676/6.08 = 4.11 V、690/6.08 = 4.20 V
+// 两者自洽（5.000 V 恰好反推 6.08，电池读数落在满电区间），故分压比取 6.08。
+//
+// 结论：电池一直是满的。之前"电量 0%、图标空的"是因为锚点用了 700/900 mV，
+// 对应 4.26~5.47 V，实物永远够不着。现在的锚点按 6.08 换算：
+//   0%   = 3.40 V / 6.08 ≈ 562 mV
+//   100% = 4.20 V / 6.08 ≈ 694 mV
+// 中途的非线性由 menghua_power.h 里的曲线表处理。
+// 插 USB 时读数会顶到 5 V（≈822 mV），会被夹到 100% —— 那是调试态，忽略即可。
+#define BATTERY_LEVEL_CALIBRATED 1
+#define BATTERY_MV_EMPTY 562  // 0%   引脚 mV（= 3.40 V / 6.08）
+#define BATTERY_MV_FULL 694   // 100% 引脚 mV（= 4.20 V / 6.08）
 
 // 省电/关机节奏（原厂 board 构造 @0x4202872C + power_shutdown_timer @0x42027520）：
 //   PowerSaveTimer(-1, 300)          空闲 300 s 进休眠
 //   power_shutdown_timer 1 s 周期    未充电连续 7200 s、或充电中连续 1800 s → 拉低 GPIO13 关机
 #define POWER_SAVE_SLEEP_SECONDS 300
 #define POWER_SAVE_SHUTDOWN_SECONDS 7200
+
+// 设置菜单（menghua_menu.h）。
+// 开关：音量+ 与音量− 同时按住（组合键），再按一次退出；30 s 无操作自动退出。
+// 菜单内：BOOT 单击切到下一项，音量+/- 单击调值、长按跳到端点。
+// 四项都写已有的存储键，靠现成机制生效，不改公共代码：
+//   亮度     display/brightness   → Backlight::RestoreBrightness() 开机读
+//   息屏     wifi/sleep_dim_min   → PowerSaveTimer::ApplySettings() 每秒轮询
+//   自动关机 wifi/sleep_off_min   → 同上
+//   AEC 默认 menghua/aec_default  → 板级构造里 SetAecMode()
+#define MENU_BRIGHTNESS_MIN 1
+#define MENU_BRIGHTNESS_MAX 100
+#define MENU_BRIGHTNESS_STEP 5
+#define MENU_SLEEP_MIN 1
+#define MENU_SLEEP_MAX 30
+#define MENU_SHUTDOWN_MIN 10
+#define MENU_SHUTDOWN_MAX 120
+#define MENU_SHUTDOWN_STEP 10
+#define MENU_IDLE_CLOSE_SECONDS 30
+// NVS 键名上限 15 字符；namespace 同理。
+#define MENU_NVS_NAMESPACE "menghua"
+#define MENU_NVS_AEC_DEFAULT "aec_default"
+// 组合键判定：两键按下时间差上限，以及判定成立后抑制单击/长按的时间窗
+#define MENU_COMBO_WINDOW_MS 400
+#define MENU_COMBO_SUPPRESS_MS 800
 
 #endif  // _BOARD_CONFIG_H_

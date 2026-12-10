@@ -10,6 +10,7 @@
 #include "config.h"
 #include "display/lcd_display.h"
 #include "lvgl_theme.h"
+#include "menghua_menu.h"
 #include "menghua_power.h"
 #include "power_save_timer.h"
 #include "wifi_board.h"
@@ -62,6 +63,53 @@ public:
         Display::SetEmojiCollection(collection);
         ApplyBoardLayout();
     }
+
+    // 调音量时把顶栏的时间临时换成音量数值（原厂就是这么显示的：时间位变音量）。
+    // 只在 idle 时生效——其它状态下顶栏显示的是「连接中 / 说话中」这类状态文字，
+    // 别去覆盖它们。
+    void ShowVolumeHint(int volume) {
+        if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+            return;
+        }
+        volume_hint_ = volume;
+        volume_hint_until_ms_ = esp_timer_get_time() / 1000 + kVolumeHintMs;
+        volume_hint_restore_ = true;
+        DisplayLockGuard lock(this);
+        if (status_label_ != nullptr) {
+            lv_label_set_text_fmt(status_label_, "音量 %d", volume);
+        }
+    }
+
+    // 基类的 UpdateStatusBar 每秒把时间写进 status_label_。提示期间**不能让基类写**，
+    // 否则同一秒内先写时间、再被我们覆盖成音量，LVGL 中间刷一帧，看起来就是每秒闪一下
+    // （`last_displayed_clock_min_` 就是那个闸门：它等于当前分钟时基类不会重写时间）。
+    // 提示结束时再把它置 -1，强制基类立刻把时间画回来。
+    void UpdateStatusBar(bool update_all = false) override {
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        const bool active = now_ms < volume_hint_until_ms_;
+        if (active && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+            // 基类照常跑（电池/网络图标继续更新），但闸门保持不动，时间不会被重写
+            SpiLcdDisplay::UpdateStatusBar(update_all);
+            DisplayLockGuard lock(this);
+            if (status_label_ != nullptr) {
+                lv_label_set_text_fmt(status_label_, "音量 %d", volume_hint_);
+            }
+            return;
+        }
+        if (volume_hint_restore_) {
+            volume_hint_restore_ = false;
+            last_displayed_clock_min_ = -1;
+            SpiLcdDisplay::UpdateStatusBar(true);
+            return;
+        }
+        SpiLcdDisplay::UpdateStatusBar(update_all);
+    }
+
+private:
+    static constexpr int kVolumeHintMs = 1500;
+    int volume_hint_ = 0;
+    int64_t volume_hint_until_ms_ = 0;
+    bool volume_hint_restore_ = false;
 
 private:
     // 顶栏 / 表情 / 字幕三段的几何，SetupUI 与资源加载后各算一次（幂等）。
@@ -130,7 +178,17 @@ private:
     MenghuaLcdDisplay* display_ = nullptr;
     MenghuaPowerMonitor* power_ = nullptr;
     PowerSaveTimer* power_save_timer_ = nullptr;
-    bool last_discharging_ = false;
+    MenghuaMenu* menu_ = nullptr;
+
+    // 音量+ 与音量− 的按住状态：两键同时按住 = 组合键（开/关设置菜单）。
+    struct VolumeKeyState {
+        bool down = false;
+        int64_t down_us = 0;
+    };
+    VolumeKeyState vol_up_state_;
+    VolumeKeyState vol_dn_state_;
+    bool combo_latched_ = false;
+    int64_t suppress_click_until_us_ = 0;
 
     // 原厂 board 构造最先做的事：把 GPIO13 配成输出并拉高（电源自锁），
     // 关机时拉低即断电（power_shutdown_timer @0x42027520 就是这么干的）。
@@ -154,25 +212,62 @@ private:
 
     // 原厂节奏：空闲 300 s 进休眠；未充电连续 7200 s 关机（充电中 1800 s 关机，
     // PowerSaveTimer 只能表达一档，这里取未充电那档，充电中不睡）。
+    // PowerSaveTimer 认的是"任意分钟数"（0 表示关掉这一档），而菜单只允许 1~30 / 10~120。
+    // 一旦 NVS 里被写入越界值（调试脚本、旧固件、手工 nvs 写入），菜单会显示成夹过的数字，
+    // 但定时器仍按原值跑 —— 出现"菜单写 30 分钟、实际 2 分钟就关机"这种事。
+    // 所以开机先把越界值修回板级默认，保证菜单看到的和真正生效的是同一个数。
+    void SanitizePowerSettings() {
+        Settings settings("wifi", true);
+        const int dim_default = POWER_SAVE_SLEEP_SECONDS / 60;
+        const int off_default = POWER_SAVE_SHUTDOWN_SECONDS / 60;
+        const int dim = settings.GetInt("sleep_dim_min", dim_default);
+        const int off = settings.GetInt("sleep_off_min", off_default);
+        const int dim_fixed =
+            (dim < MENU_SLEEP_MIN || dim > MENU_SLEEP_MAX) ? dim_default : dim;
+        const int off_fixed =
+            (off < MENU_SHUTDOWN_MIN || off > MENU_SHUTDOWN_MAX) ? off_default : off;
+        if (dim_fixed != dim) {
+            ESP_LOGW(TAG, "sleep_dim_min %d out of range, reset to %d", dim, dim_fixed);
+            settings.SetInt("sleep_dim_min", dim_fixed);
+        }
+        if (off_fixed != off) {
+            ESP_LOGW(TAG, "sleep_off_min %d out of range, reset to %d", off, off_fixed);
+            settings.SetInt("sleep_off_min", off_fixed);
+        }
+    }
+
     void InitializePowerSaveTimer() {
+        SanitizePowerSettings();
         power_save_timer_ =
             new PowerSaveTimer(-1, POWER_SAVE_SLEEP_SECONDS, POWER_SAVE_SHUTDOWN_SECONDS);
         power_save_timer_->OnEnterSleepMode([this]() {
             ESP_LOGI(TAG, "Enter sleep mode");
+            // SetPowerSaveMode(true) 只是把表情切成 sleepy（LvglDisplay 的实现里就这么写的），
+            // 真正关屏必须由背光来关：PWM 占空比拉到 0。之前写 10，10% 背光仍然亮着，
+            // 用户看到的就是"表情变成睡眠了但屏幕没黑"。
             GetDisplay()->SetPowerSaveMode(true);
-            GetBacklight()->SetBrightness(10);
+            GetBacklight()->SetBrightness(0);
         });
         power_save_timer_->OnExitSleepMode([this]() {
             ESP_LOGI(TAG, "Exit sleep mode");
             GetDisplay()->SetPowerSaveMode(false);
+            // RestoreBrightness() 从 NVS（display/brightness）读回菜单里设的亮度
             GetBacklight()->RestoreBrightness();
         });
-        power_save_timer_->OnShutdownRequest([]() {
+        power_save_timer_->OnShutdownRequest([this]() {
+            // 充电中不放手：底座供电时拉低自锁并不会断电，只会留下「自锁已放开但仍在运行」
+            // 的状态——之后一拿走底座立刻黑屏，用户完全看不出来。PowerSaveTimer 只请求一次，
+            // 返回即代表本次不关机、也不重试。
+            if (power_ != nullptr && power_->charging()) {
+                ESP_LOGI(TAG, "Idle timeout but charging, skip shutdown");
+                return;
+            }
             ESP_LOGI(TAG, "Idle timeout, releasing power hold");
             gpio_set_level(POWER_HOLD_PIN, 0);
         });
-        // 先按「放电中」使能；真正的开关跟着 GetBatteryLevel() 的充电状态走
-        // （和 minsi-k08-dual 同一套做法：插电就停表，拔电就重置一轮）。
+        // 定时器常开：息屏与自动关机都不该受充电状态影响。早先是按 discharging 开关整个
+        // 定时器，结果是插着电既不熄屏也不关机；而且「开机时就插着电」那条路径因为初值
+        // 相同、永远不会触发停表，行为又不一样。
         power_save_timer_->SetEnabled(true);
     }
 
@@ -239,12 +334,19 @@ private:
             volume = 100;
         }
         codec->SetOutputVolume(volume);
+        ESP_LOGI(TAG, "volume -> %d", volume);
+        if (display_ != nullptr) {
+            display_->ShowVolumeHint(volume);
+        }
     }
 
     void SetVolumeWithHint(int volume, const char* hint) {
         auto* codec = GetAudioCodec();
         if (codec != nullptr) {
             codec->SetOutputVolume(volume);
+        }
+        if (display_ != nullptr) {
+            display_->ShowVolumeHint(volume);
         }
         // 原厂把提示打到聊天区（display 对象在 +0x1F0），这里用同一层接口。
         auto* display = GetDisplay();
@@ -257,9 +359,71 @@ private:
     // GPIO2 音量 +（单击 ±10、长按 100）；GPIO4 音量 -（单击 -10、长按静音）。
     // 原厂每个回调第一条指令都是把 board+0x20C（空闲关机计数）清零，这里用 WakeUpPowerTimer()
     // 等价。
+    // ---- 组合键：音量+ 与 音量− 同时按住 ----
+    // iot_button 给每个键单独派发按下/抬起，这里自己配对。判定成立后必须抑制两个键各自的
+    // 单击与长按——否则松手时还会再调一次音量，或者弹出「最大音量 / 已静音」的提示。
+    // 按住不放期间（combo_latched_）也要抑制，否则 1 s 后照样会触发长按。
+    bool VolumeClickSuppressed() const {
+        return combo_latched_ || esp_timer_get_time() < suppress_click_until_us_;
+    }
+
+    void OnVolumeKeyPress(bool is_up) {
+        int64_t now = esp_timer_get_time();
+        auto& self = is_up ? vol_up_state_ : vol_dn_state_;
+        auto& other = is_up ? vol_dn_state_ : vol_up_state_;
+        ESP_LOGD(TAG, "vol%c press", is_up ? '+' : '-');
+        self.down = true;
+        self.down_us = now;
+        if (!other.down || combo_latched_) {
+            return;
+        }
+        if ((now - other.down_us) > (int64_t)MENU_COMBO_WINDOW_MS * 1000) {
+            ESP_LOGW(TAG, "combo missed: gap %lld ms", (long long)((now - other.down_us) / 1000));
+            return;
+        }
+        ESP_LOGI(TAG, "combo detected (gap %lld ms)", (long long)((now - other.down_us) / 1000));
+        combo_latched_ = true;
+        suppress_click_until_us_ = now + (int64_t)MENU_COMBO_SUPPRESS_MS * 1000;
+        WakeUpPowerTimer();
+        if (menu_ != nullptr) {
+            menu_->Toggle();
+        }
+    }
+
+    void OnVolumeKeyRelease(bool is_up) {
+        auto& self = is_up ? vol_up_state_ : vol_dn_state_;
+        ESP_LOGD(TAG, "vol%c release", is_up ? '+' : '-');
+        self.down = false;
+        if (vol_up_state_.down || vol_dn_state_.down) {
+            return;
+        }
+        if (combo_latched_) {
+            // 两键都松开了，但单击/长按事件还会紧随其后派发，再压一个窗口
+            suppress_click_until_us_ = esp_timer_get_time() + (int64_t)MENU_COMBO_SUPPRESS_MS * 1000;
+            combo_latched_ = false;
+        }
+    }
+
+    // 菜单里的「AEC 默认」存在 NVS；没存过就沿用编译期默认（本板
+    // CONFIG_USE_SERVER_AEC=y → kAecOnServerSide，Application 构造函数里已经设好）。
+    void ApplyAecDefault() {
+        Settings settings(MENU_NVS_NAMESPACE);
+        auto& app = Application::GetInstance();
+        const bool want_on =
+            settings.GetBool(MENU_NVS_AEC_DEFAULT, app.GetAecMode() != kAecOff);
+        if (want_on != (app.GetAecMode() != kAecOff)) {
+            app.SetAecMode(want_on ? kAecOnServerSide : kAecOff);
+        }
+    }
+
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             WakeUpPowerTimer();
+            // 菜单打开时 BOOT 是「下一项」，不切对话；正常态语义完全不变。
+            if (menu_ != nullptr && menu_->IsOpen()) {
+                menu_->NextItem();
+                return;
+            }
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
@@ -268,39 +432,82 @@ private:
             app.ToggleChatState();
         });
         // 对齐原厂固件手感：双击切 AEC，三击进 WiFi 配网。
+        // 双击必须走 OnDoubleClick（iot_button 事件 5，独立槽位），不能用
+        // OnMultipleClick(..., 2)：Button 的 multiple-click 只有一个槽，注册第二种
+        // 连击次数会把前一个覆盖掉。原厂也是这么分的（0x4202833c：双击调
+        // 0x42023480 → 事件 5，三连击调 0x42023500(clicks=3) → 事件 6）。
         // 本板 CONFIG_USE_DEVICE_AEC=n，device-side AEC 是空转，所以只能在
         // 服务端 AEC 和关闭之间切换（SetAecMode 会主动关掉当前音频通道）。
+        // 双击是「临时切换、不写 NVS」；菜单里的「AEC 默认」才是开机默认值。
+        boot_button_.OnDoubleClick([this]() {
+            WakeUpPowerTimer();
+            if (menu_ != nullptr && menu_->IsOpen()) {
+                return;
+            }
+            auto& app = Application::GetInstance();
+            app.SetAecMode(app.GetAecMode() == kAecOff ? kAecOnServerSide : kAecOff);
+        });
         boot_button_.OnMultipleClick(
             [this]() {
                 WakeUpPowerTimer();
-                auto& app = Application::GetInstance();
-                app.SetAecMode(app.GetAecMode() == kAecOff ? kAecOnServerSide : kAecOff);
-            },
-            2);
-        boot_button_.OnMultipleClick(
-            [this]() {
-                WakeUpPowerTimer();
+                if (menu_ != nullptr && menu_->IsOpen()) {
+                    return;
+                }
                 EnterWifiConfigMode();
             },
             3);
 
-        // GPIO2：单击 +10，长按跳到最大
+        // 音量键：先喂组合键状态机（两键同时按住 = 开/关菜单），再决定是菜单还是音量。
+        volume_up_button_.OnPressDown([this]() { OnVolumeKeyPress(true); });
+        volume_up_button_.OnPressUp([this]() { OnVolumeKeyRelease(true); });
+        volume_down_button_.OnPressDown([this]() { OnVolumeKeyPress(false); });
+        volume_down_button_.OnPressUp([this]() { OnVolumeKeyRelease(false); });
+
+        // GPIO2：单击 +10 / 菜单内调值，长按跳到最大
         volume_up_button_.OnClick([this]() {
+            if (VolumeClickSuppressed()) {
+                return;
+            }
             WakeUpPowerTimer();
+            if (menu_ != nullptr && menu_->IsOpen()) {
+                menu_->Adjust(1, false);
+                return;
+            }
             AdjustVolume(VOLUME_STEP);
         });
         volume_up_button_.OnLongPress([this]() {
+            if (VolumeClickSuppressed()) {
+                return;
+            }
             WakeUpPowerTimer();
+            if (menu_ != nullptr && menu_->IsOpen()) {
+                menu_->Adjust(1, true);
+                return;
+            }
             SetVolumeWithHint(100, "最大音量");
         });
 
-        // GPIO4：单击 -10，长按静音（repo 里 volume==0 即静音，状态栏会出静音图标）
+        // GPIO4：单击 -10 / 菜单内调值，长按静音（repo 里 volume==0 即静音，状态栏会出静音图标）
         volume_down_button_.OnClick([this]() {
+            if (VolumeClickSuppressed()) {
+                return;
+            }
             WakeUpPowerTimer();
+            if (menu_ != nullptr && menu_->IsOpen()) {
+                menu_->Adjust(-1, false);
+                return;
+            }
             AdjustVolume(-VOLUME_STEP);
         });
         volume_down_button_.OnLongPress([this]() {
+            if (VolumeClickSuppressed()) {
+                return;
+            }
             WakeUpPowerTimer();
+            if (menu_ != nullptr && menu_->IsOpen()) {
+                menu_->Adjust(-1, true);
+                return;
+            }
             SetVolumeWithHint(0, "已静音");
         });
     }
@@ -314,13 +521,20 @@ public:
         InitializePower();
         InitializeSpi();
         InitializeDisplay();
+        menu_ = new MenghuaMenu(display_, DISPLAY_WIDTH, DISPLAY_HEIGHT);
         InitializeButtons();
-        GetBacklight()->SetBrightness(100);
+        // 亮度从 NVS 读回（菜单里设的值开机生效），不再硬编码 100。
+        GetBacklight()->RestoreBrightness();
         InitializePowerSaveTimer();
+        ApplyAecDefault();
 
         // VB6824 自己完成离线唤醒，唤醒词经 UART 上报；这里转交给应用层。
         auto* codec = static_cast<Vb6824AudioCodec*>(GetAudioCodec());
         codec->OnWakeUp([this](std::string word) {
+            // 菜单打开时不理会唤醒，否则会一边翻菜单一边进对话
+            if (menu_ != nullptr && menu_->IsOpen()) {
+                return;
+            }
             WakeUpPowerTimer();
             Application::GetInstance().WakeWordInvoke(word);
         });
@@ -345,17 +559,10 @@ public:
         }
         level = power_->level();
         charging = power_->charging();
-        // 分压比没标定前不要报「放电中」——否则 0% 会立刻弹出低电提示（原厂根本没读过电池，
-        // 见 config.h / §18.6）。标定后把 BATTERY_LEVEL_CALIBRATED 置 1 即可恢复。
+        // 只有真在放电才算「放电中」：0% 时会弹低电提示，插着电不能弹。
+        // 省电定时器不在这里开关——息屏/自动关机与充电状态无关，
+        // 只有断电那一步会在 OnShutdownRequest 里单独判断（见 InitializePowerSaveTimer）。
         discharging = !charging && BATTERY_LEVEL_CALIBRATED;
-        // 充电时不让省电定时器计时（原厂充电走的是另一档 1800 s 关机）；
-        // 插拔状态一变就重开一轮，避免「插着电被判定空闲」。
-        if (discharging != last_discharging_) {
-            last_discharging_ = discharging;
-            if (power_save_timer_ != nullptr) {
-                power_save_timer_->SetEnabled(discharging);
-            }
-        }
         return true;
     }
 };

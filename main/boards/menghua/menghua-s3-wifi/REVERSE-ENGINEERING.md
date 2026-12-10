@@ -19,6 +19,10 @@
 | 14 | 两个崩溃的根因、指纹、修复 | **遇到重启先看这节** |
 | 15 | 按键、AEC、打断语义 | 改按键行为 |
 | 16 | 实机验证清单 | 刷完固件自检 |
+| 17 | 逆向工具链（IDA + Ghidra 双开、MCP 后端） | 要再挖原厂 |
+| 18 | 电源域：自锁、电量、休眠关机、顶栏图标、分层布局、assets | 改电源/UI |
+| 19 | 三个按键的回调地址与语义 | 改按键行为 |
+| 20 | 设置菜单、音量显示、唤醒应答、电池标定（2026-12-10） | **改这四块之前先看** |
 
 ---
 
@@ -331,10 +335,20 @@ esptool --chip esp32s3 -p /dev/cu.usbmodem212201 -b 921600 write-flash \
 ### 任务栈：解码落在 `audio_input` 上
 
 本仓库的 `Vb6824AudioCodec::Read()` 里直接做 `esp_opus_dec_decode`，而原厂把解码放在
-独立的 `opus_codec` 任务（栈 26624 B），`audio_input` 只给 4096 B。所以
-`main/audio/audio_service.cc` 的非 AFE 分支已把 `audio_input` 抬到 `2048*8`（16 KB）、
-`audio_output` 抬到 `2048*2`（4 KB）。改成 4 KB 会立刻
-`***ERROR*** A stack overflow in task audio_input`，而且发生在
+独立的 `opus_codec` 任务（栈 26624 B），`audio_input` 只给 4096 B。所以本板用 Kconfig 把
+`audio_input` 抬到 16 KB、`audio_output` 抬到 4 KB：
+
+```
+CONFIG_AUDIO_LITE_INPUT_TASK_STACK_SIZE=16384    ← 本板 config.json 追加
+CONFIG_AUDIO_LITE_OUTPUT_TASK_STACK_SIZE=4096
+```
+
+> 2026-12-10 修订：这两个数早期是**写死在** `audio_service.cc` 的非 AFE 分支里的（`2048*8`），
+> 但那个 `#else` 是所有非 S3/P4/S31 平台共用的，等于给 esp32/c3/c5/c6 那 34 块板白加 14 KB
+> 任务栈。现在改成 Kconfig（默认 4096 / 2048，谁需要谁放大），`bread-compact-esp32` 实测
+> 仍是 4096/2048，本板是 16384/4096。
+
+栈留 4 KB 会立刻 `***ERROR*** A stack overflow in task audio_input`，而且发生在
 `AudioCodec: Set input enable to true` 之后、`decoded N frames` 之前 —— 这是个很好认的指纹。
 
 ### 按键与唤醒词
@@ -598,14 +612,15 @@ rst:0xc (RTC_SW_CPU_RST)
 原厂之所以敢给 4096 B，是因为它把解码挪到了 26624 B 的 `opus_codec` 任务（见 §12）。我们这边
 解码落在 `audio_input` 上，栈必须自己加。
 
-**修复**（`main/audio/audio_service.cc` 非 AFE 分支）：
+**修复**（`main/audio/audio_service.cc` 非 AFE 分支，2026-12-10 起改用 Kconfig）：
 
 | 任务 | 原来 | 现在 |
 |---|---|---|
-| `audio_input` | `2048 * 2`（4 KB） | `2048 * 8`（16 KB） |
-| `audio_output` | `2048`（2 KB） | `2048 * 2`（4 KB，含 24k→16k 重采样） |
+| `audio_input` | `2048 * 2`（4 KB） | `CONFIG_AUDIO_LITE_INPUT_TASK_STACK_SIZE`，默认 4096，本板 16384 |
+| `audio_output` | `2048`（2 KB） | `CONFIG_AUDIO_LITE_OUTPUT_TASK_STACK_SIZE`，默认 2048，本板 4096 |
 
-代价约 18 KB SRAM，实测启动后 `free sram: 177931`，够用。
+代价约 18 KB SRAM（仅本板），实测启动后 `free sram: 177931`，够用。改成 Kconfig 的原因见
+§10「任务栈」那条修订说明：写死在共用分支里会把这份开销强加给 34 块非 S3 小板。
 
 **指纹**：崩溃前一定是 `Set input enable to true` 紧跟 `stack overflow`，
 且**没有**任何 `decoded N frames`。修好后的正常日志是 `Vb6824Codec: decoded 100 frames, last 40 bytes -> 320 samples`。
@@ -1175,3 +1190,128 @@ probe emo: uses_image=1 img_hidden=0 img=(110,47)-(173,107)
 所以 §18.9 那套「4 行封顶」的几何必须在字体换过之后**再算一遍**，否则带高还是按 23 算的。
 实现上把几何抽成 `ApplyBoardLayout()`，在 `SetupUI()` 和 `SetEmojiCollection()` 里各调一次
 （后者正好是 `Assets::Apply()` 在挂完字体和表情集合后回调的接口），幂等、不依赖定时器。
+
+---
+
+## 20. 设置菜单、音量显示、唤醒应答、电池标定（2026-12-10 实机验证）
+
+这一轮全部在真机上跑过，结论按「改之前要知道什么」组织。
+
+### 20.1 设置菜单（`menghua_menu.h`）
+
+四项：亮度、息屏时间、自动关机、AEC 默认。**全部写仓库已有的存储键，靠现成机制生效**，
+公共代码一行没动：
+
+| 项 | 范围/档位 | 存储键 | 生效机制 |
+|---|---|---|---|
+| 亮度设置 | 1–100，±5 | `display/brightness` | `SetBrightness()` 即时；开机 `RestoreBrightness()` |
+| 息屏时间 | 1–30 分钟，±1 | `wifi/sleep_dim_min` | `PowerSaveTimer::ApplySettings()` 每秒轮询，1 s 内生效 |
+| 自动关机 | 10–120 分钟，±10 | `wifi/sleep_off_min` | 同上 |
+| AEC 默认 | 开(服务端)/关 | `menghua/aec_default` | 板级构造 `ApplyAecDefault()` → `SetAecMode()` |
+
+键位（**BOOT 的原语义完全没动**）：
+
+| 场景 | BOOT(GPIO0) | 音量+(GPIO2) | 音量−(GPIO4) | 组合键 |
+|---|---|---|---|---|
+| 正常态 | 单击切对话 · 双击切 AEC · 三击配网 | 单击 +10 · 长按 100 | 单击 −10 · 长按静音 | **开菜单** |
+| 菜单内 | **单击 下一项** | 单击 值+ · 长按 到最大 | 单击 值− · 长按 到最小 | **关菜单** |
+
+退出还有两条兜底：30 s 无操作自动退出；`GetDeviceState() != kDeviceStateIdle` 时自动退出
+（服务端断线重连会把状态改走）。
+
+**组合键怎么做的**：`Button` 只有 `OnPressDown/OnPressUp`，板级自己配对——
+任一键按下时若另一键已按住且间隔 ≤ 400 ms（`MENU_COMBO_WINDOW_MS`）判定成立。
+三个必须处理的副作用：
+
+1. 成立后要抑制两键各自的**单击**（否则松手时会再调一次音量）——用时间戳窗 `MENU_COMBO_SUPPRESS_MS`；
+2. 按住不放期间也要抑制**长按**（1 s 后 `LONG_PRESS_START` 照样会来），所以判定里带了 `combo_latched_`；
+3. 两键都松开时再压一个窗口，因为 `SINGLE_CLICK` 在松开之后才派发。
+
+**UI**：`lv_layer_top()` 上一块圆角面板（284×240 里 264×224，radius 18，border 2 白，bg 黑），
+四行文本用主题文本字体（assets 加载后是 `font_noto_sans_common_16_4`），选中行外套一个
+圆角选择框（宽 = 文本宽 + 16，高 30，radius 10）。所有 LVGL 调用都在 `DisplayLockGuard` 里。
+
+### 20.2 顶栏音量显示
+
+原厂是在调音量时**把顶栏时间临时换成音量数值**，本板照做，实现在
+`MenghuaLcdDisplay::UpdateStatusBar()` 的覆盖里：
+
+- `ShowVolumeHint(v)` 立刻写 `status_label_`，并记一个 1.5 s 的截止时间；
+- 覆盖的 `UpdateStatusBar()` 在窗口内先跑基类（电池/网络图标照更新），再把时间位改成 `音量 N`；
+- 窗口结束后把 `last_displayed_clock_min_` 置 -1 再调一次基类，强制立刻重画时间——
+  这个成员是 `LvglDisplay` 的 protected，子类能碰，否则时间要等下一分钟才回来；
+- **只在 `kDeviceStateIdle` 生效**，其它状态下顶栏是「连接中/说话中」，不能被覆盖。
+
+### 20.3 唤醒后服务端应答（为什么之前只有「咚」）
+
+`ContinueWakeWordInvoke()` 里那条分支原来是 `#if CONFIG_SEND_WAKE_WORD_DATA`，而这个符号
+`depends on USE_AFE_WAKE_WORD || USE_CUSTOM_WAKE_WORD`。本板唤醒在 VB6824 里做，两者都是 n，
+于是**从来不向服务端发 `listen/detect`**，只播本地 popup（「咚」），服务端自然不会开口。
+
+修法（不改语义、只放宽条件）：新增 `CONFIG_WAKE_WORD_IN_CODEC`（本板 y），
+把那儿改成 `#if CONFIG_SEND_WAKE_WORD_DATA || CONFIG_WAKE_WORD_IN_CODEC`。
+芯片内唤醒没有本地录制的唤醒词音频，`PopWakeWordPacket()` 恒空，所以只发文本：
+
+```
+{"session_id":"...","type":"listen","state":"detect","text":"你好喵喵"}
+```
+
+实机确认：唤醒后服务端会正常应答。
+
+### 20.4 电池标定：分压比 6.08，1100 mAh
+
+**这台机器的供电结构**（拆机确认）：底部磁吸只引出 VCC/GND（充电），USB 是主板上独立的
+SH1.0 调试口，两路分开；电池是 **103035 / 1100 mAh** 软包。ADC（GPIO11 / ADC2_CH0）的分压点
+在**系统电源轨**上，不是独立的电池采样脚，所以插着 USB 时读到的是 VBUS。
+
+实测（12 dB + curve fitting 之后的引脚 mV）：
+
+| 状态 | 引脚 mV | raw | 反推电压 |
+|---|---|---|---|
+| USB 插着 | 797~823 | 905~937 | 4.85~5.00 V（= VBUS） |
+| 电池（充满） | 690 | 781 | 4.20 V |
+| 电池（用了一会儿） | 676 | 764 | 4.11 V |
+
+`5.00 / 0.822 = 6.08`，`4.20 / 0.690 = 6.09` —— 两个方向独立算出同一个分压比，故取 **6.08**。
+
+**结论：之前「电量 0%、图标空的」是锚点错，不是硬件问题。** 旧锚点 `700/900 mV` 对应
+4.26~5.47 V，实物永远够不着。现在 `menghua_power.h` 用一张曲线表（线性会把 3.8 V 那一段算歪）：
+
+| 引脚 mV | 562 | 579 | 595 | 612 | 628 | 645 | 661 | 694 |
+|---|---|---|---|---|---|---|---|---|
+| 电量 | 0% | 5% | 12% | 25% | 40% | 60% | 75% | 100% |
+| 电池电压 | 3.40 | 3.52 | 3.62 | 3.72 | 3.82 | 3.92 | 4.02 | 4.22 V |
+
+**充电检测（GPIO12）极性实测是「高 = 充电」**，`BATTERY_CHARGING_ACTIVE_LOW` 保持 0：
+底座充电 → 闪电图标；拔线用电池 → 普通电量图标；插 USB → 普通满格（读数被 VBUS 顶到 100%，
+调试态，日常看不到）。
+
+> 电量图标在**插着 USB** 时一定显示满格，因为分压挂在系统电源轨上，物理上分不出电池还剩多少。
+> 这是硬件接法决定的，不是 bug。
+
+### 20.5 音量键"无效"的排查结论（记下来别再走一遍）
+
+现象：修改后用户报「音量键完全无效、组合键也无效」。实际全部正常，只是**没有视觉反馈**。
+
+证据（串口，按键时逐条）：
+
+```
+KEYS vol+/gpio2 level 1 -> 0        ← 空闲 1、按下 0，低有效 + 内部上拉，与原厂一致
+vol+ press / vol+ release           ← iot_button 回调正常派发
+volume -> 30 … 70                   ← 命令真的发出去了
+combo detected (gap 9~64 ms)        ← 组合键判定成立
+MenghuaMenu: menu opened / closed   ← 菜单确实开了又关
+```
+
+**教训**：音量这种"改了但看不见"的功能，光凭用户描述无法判断是按键没触发还是没显示。
+下次先加一条 `volume -> N` 的日志，再谈"无效"。
+
+### 20.6 `Button` 的多连击改造已回退
+
+`5b00057b` 曾把 `on_multiple_click_` 单槽改成按 clicks 分别存回调，理由是「chd 两块板各注册了
+两处、只有后注册的生效」。**这个理由不成立**：全仓库 `OnMultipleClick(` 每块板只调用一次
+（chd 那几行里多出来的是 `ESP_LOGD` 日志，不是注册）；而且原厂的 `Button` 也是单槽
+（`FUN_421c32ac` 只调 `btn+0x58` 一个 `std::function`，完全不看 clicks），双击走的是
+**事件 5 `BUTTON_DOUBLE_CLICK`**，三连击走事件 6 + clicks=3，两者本来就分槽。
+
+现在已回退成原样，本板双击用 `OnDoubleClick`、三连击用 `OnMultipleClick(..., 3)`。

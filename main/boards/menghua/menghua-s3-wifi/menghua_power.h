@@ -33,6 +33,8 @@ public:
     bool charging() const { return charging_; }
     // 引脚电压（mV），实机标定时看这个
     int pin_millivolts() const { return pin_millivolts_; }
+    // 最近一次原始码值：没有串口时靠屏幕标定要用
+    int last_raw() const { return last_raw_; }
 
 private:
     static constexpr const char* kTag = "MenghuaPower";
@@ -58,6 +60,7 @@ private:
     int sample_ticks_ = 0;
     int level_ = 100;
     int pin_millivolts_ = 0;
+    int last_raw_ = 0;
     bool charging_ = false;
 
     static void TimerCallback(void* arg);
@@ -159,6 +162,10 @@ inline void MenghuaPowerMonitor::Sample() {
     }
     int raw = 0;
     if (adc_oneshot_read(adc_handle_, channel_, &raw) != ESP_OK) {
+        // ADC 读失败（ADC2 与 Wi-Fi 抢资源等）会一直保持上一次的值，先留个痕迹
+        if (sample_ticks_ < 6) {
+            ESP_LOGW(kTag, "adc_oneshot_read failed");
+        }
         return;
     }
     int mv = raw;
@@ -171,6 +178,7 @@ inline void MenghuaPowerMonitor::Sample() {
 
     samples_[sample_index_] = static_cast<uint16_t>(mv);
     sample_index_ = (sample_index_ + 1) % kWindow;
+    last_raw_ = raw;
     if (sample_count_ < kWindow) {
         sample_count_++;
     }
@@ -186,7 +194,7 @@ inline void MenghuaPowerMonitor::Sample() {
     }
 
     // 60 s 一条，既是健康检查也是实机标定原始数据（换算百分比只靠 mV）。
-    // 前 6 次（10 s 一次）密集打点：标定时看趋势用
+    // 前 6 次（1 s 一次）密集打点：插拔电源时能直接看到跳变
     if (sample_ticks_ == 0) {
         ESP_LOGI(kTag, "first sample: %d mV (raw %d) -> %d%%, charging=%d", pin_millivolts_, raw,
                  level_, charging_);
@@ -201,16 +209,39 @@ inline void MenghuaPowerMonitor::Sample() {
 }
 
 inline int MenghuaPowerMonitor::MapToPercent(int mv) const {
-    // 锚点线性映射；BATTERY_LEVEL_CALIBRATED=0 时只是参考值，板级不会据此弹低电提示。
-    constexpr int kEmptyMv = BATTERY_MV_EMPTY;
-    constexpr int kFullMv = BATTERY_MV_FULL;
-    if (mv <= kEmptyMv) {
+    // 锂电静置电压 → 剩余电量（粗曲线），引脚 mV = 电池 mV / 6.08（推导见 config.h）。
+    // 线性夹在两个锚点之间会把中段算歪（3.8 V 真实约 40%，线性会给 50%），所以用表 + 插值。
+    struct Point {
+        int mv;
+        int pct;
+    };
+    static constexpr Point kCurve[] = {
+        {562, 0},    // 3.40 V
+        {579, 5},    // 3.52 V
+        {595, 12},   // 3.62 V
+        {612, 25},   // 3.72 V
+        {628, 40},   // 3.82 V
+        {645, 60},   // 3.92 V
+        {661, 75},   // 4.02 V
+        {694, 100},  // 4.22 V
+    };
+    constexpr int kN = static_cast<int>(sizeof(kCurve) / sizeof(kCurve[0]));
+    if (mv <= kCurve[0].mv) {
         return 0;
     }
-    if (mv >= kFullMv) {
-        return 100;
+    if (mv >= kCurve[kN - 1].mv) {
+        return 100;  // 插着 USB 时读数顶到 VBUS 5 V，落在这里，按满电显示
     }
-    return (mv - kEmptyMv) * 100 / (kFullMv - kEmptyMv);
+    for (int i = 1; i < kN; i++) {
+        if (mv < kCurve[i].mv) {
+            const int mv0 = kCurve[i - 1].mv;
+            const int mv1 = kCurve[i].mv;
+            const int p0 = kCurve[i - 1].pct;
+            const int p1 = kCurve[i].pct;
+            return p0 + (mv - mv0) * (p1 - p0) / (mv1 - mv0);
+        }
+    }
+    return 100;
 }
 
 #endif  // _MENGHUA_POWER_H_
