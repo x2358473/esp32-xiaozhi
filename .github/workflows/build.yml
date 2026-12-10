@@ -9,13 +9,8 @@ on:
         description: 'Board directory to build (e.g. waveshare/esp32-s3-rlcd-4.2); empty or "all" for the full matrix'
         required: false
         default: 'waveshare/esp32-s3-rlcd-4.2'
-  push:
-    branches:
-      - main
-      - ci/* # for ci test
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
+  # push 不再触发构建：本 fork 的日常出包在 xz 上跑（IDF 依赖有本地缓存，比 Actions
+  # 快很多），线上构建只作为手动兜底。需要验证时用 workflow_dispatch 指定板子。
   pull_request:
     branches:
       - main
