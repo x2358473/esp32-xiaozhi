@@ -330,17 +330,29 @@ private:
     }
 
     void InitializeButtons() {
+        // 对讲机测试模式：按住 GPIO9 手动监听，松开结束本轮并等待回答。
+        power_button_.OnPressDown([this]() {
+            auto& app = Application::GetInstance();
+            auto state = app.GetDeviceState();
+            if (state == kDeviceStateIdle || state == kDeviceStateSpeaking) {
+                ptt_active_ = true;
+                ESP_LOGI(TAG, "ptt down -> StartListening (state=%d)", (int)state);
+                app.StartListening();
+            }
+        });
+        power_button_.OnPressUp([this]() {
+            if (!ptt_active_) {
+                return;
+            }
+            ptt_active_ = false;
+            ESP_LOGI(TAG, "ptt up -> StopListening");
+            Application::GetInstance().StopListening();
+        });
         power_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
-                return;
             }
-            app.ToggleChatState();
-        });
-        power_button_.OnLongPress([]() {
-            ESP_LOGW(TAG, "power key long press, releasing power hold");
-            gpio_set_level(POWER_HOLD_GPIO, 0);
         });
         volume_up_button_.OnPressDown([this]() { OnVolumePress(true); });
         volume_up_button_.OnPressUp([this]() { OnVolumeRelease(true); });
@@ -394,6 +406,7 @@ private:
     bool vol_up_down_ = false;
     bool vol_down_down_ = false;
     bool combo_latched_ = false;
+    bool ptt_active_ = false;
     int64_t suppress_volume_until_us_ = 0;
 };
 

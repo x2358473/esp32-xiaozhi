@@ -51,3 +51,13 @@ python3 scripts/build.py zuowei/mz01-c3-lcd-mp --name zuowei-c3-realtime-lcd-mp 
   SHA-256 `77786b60b40dd9e202484a4c63827ac9ddeb00a21de1ba5be6118bdded916aa7`；
   已刷入 `ota_0`，写入校验通过，未擦写 NVS。启动日志显示静态表情 `64x61`、
   `free sram: 35132 minimal sram: 15976`，进入 `idle` 并持续运行。
+
+## 对讲机测试分支
+
+本分支（`feat/xingzhi-1.54-ptt`）仅用于测试按住说话模式：
+
+- 正常运行时按住 BOOT（GPIO9）进入手动监听，松开后停止采集并等待回答；其行为与
+  星智 1.54 TFT Wi-Fi 复刻板一致。
+- 开机阶段的 BOOT 单击仍用于进入配网。
+- 因为长按 BOOT 现在用于说话，本测试分支不再使用 GPIO9 长按 3 秒断电，避免说话超过
+  3 秒时关机；主分支的普通点击对话和长按断电逻辑不受影响。
