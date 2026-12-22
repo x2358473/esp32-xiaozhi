@@ -167,6 +167,11 @@ private:
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+    // Manual listening (press-to-talk) may be released while the audio channel is
+    // still connecting. Remember both halves of that overlap so the late connect
+    // can be abandoned instead of leaving the microphone open.
+    bool manual_listen_connecting_ = false;
+    bool manual_listen_stop_pending_ = false;
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 
@@ -199,6 +204,7 @@ private:
     void CheckNewVersion();
     void InitializeProtocol();
     void ShowActivationCode(const std::string& code, const std::string& message);
+    void DrainAudioSendQueue();
     void SetListeningMode(ListeningMode mode);
     ListeningMode GetDefaultListeningMode() const;
     

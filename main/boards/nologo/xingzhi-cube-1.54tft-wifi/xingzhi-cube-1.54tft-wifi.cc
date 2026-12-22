@@ -28,8 +28,8 @@ private:
     PowerManager* power_manager_;
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
-    bool volume_mode_ = false;
     bool screen_off_ = false;
+    bool ptt_active_ = false;
 
     void InitializePowerManager() {
         power_manager_ = new PowerManager(GPIO_NUM_38);
@@ -72,90 +72,46 @@ private:
         ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &buscfg, SPI_DMA_CH_AUTO));
     }
 
-    // 音量调节模式：长按进入，模式内单击 +10 / 双击 -10（均在 0-100 循环），再次长按退出。
-    // 正常页面单击仍是对话开关，双击切换息屏/亮屏。
-    void ShowVolumeHud(int volume) {
-        // 长时间显示，靠退出模式时的 HideNotification() 主动清除
-        GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume) + "%", 3600 * 1000);
-    }
-
-    void EnterVolumeMode() {
-        volume_mode_ = true;
-        ShowVolumeHud(GetAudioCodec()->output_volume());
-    }
-
-    void ExitVolumeMode() {
-        volume_mode_ = false;
-        GetDisplay()->HideNotification();
-    }
-
-    void AdjustVolume(int delta) {
-        auto codec = GetAudioCodec();
-        int volume = codec->output_volume() + delta;
-        // 0 和 100 都必须能停到：越过上端回到 0，越过下端回到 100。
-        // 之前按 100 取模，加一路永远跳过 0（100+10 -> 10），减一路永远跳过 100（0-10 -> 90）。
-        if (volume > 100) {
-            volume = 0;
-        } else if (volume < 0) {
-            volume = 100;
-        }
-        codec->SetOutputVolume(volume);
-        ShowVolumeHud(volume);
-    }
-
-    void ToggleScreenOff() {
-        screen_off_ = !screen_off_;
-        GetDisplay()->SetPowerSaveMode(screen_off_);
-        if (screen_off_) {
-            GetBacklight()->SetBrightness(1);
-        } else {
-            GetBacklight()->RestoreBrightness();
-            power_save_timer_->WakeUp();
-        }
+    void WakeScreen() {
+        screen_off_ = false;
+        GetDisplay()->SetPowerSaveMode(false);
+        GetBacklight()->RestoreBrightness();
+        power_save_timer_->WakeUp();
     }
 
     void InitializeButtons() {
-        boot_button_.OnClick([this]() {
+        // 这块复刻板只有 BOOT 一个可用按键，正常页面专职做对讲（按住说话）：
+        // 按下立即开始手动监听，松开结束本轮。原来的单击切对话、双击息屏和
+        // 长按音量模式都已让位；自动息屏仍由 PowerSaveTimer 负责，息屏后的
+        // 第一次按下只负责亮屏，避免黑屏误开麦。
+        boot_button_.OnPressDown([this]() {
             if (screen_off_) {
-                ToggleScreenOff();
+                WakeScreen();
                 return;
             }
             power_save_timer_->WakeUp();
-            if (volume_mode_) {
-                AdjustVolume(10);
+            auto& app = Application::GetInstance();
+            auto state = app.GetDeviceState();
+            if (state == kDeviceStateIdle || state == kDeviceStateSpeaking) {
+                ptt_active_ = true;
+                app.StartListening();
+            }
+        });
+
+        boot_button_.OnPressUp([this]() {
+            if (!ptt_active_) {
                 return;
             }
+            ptt_active_ = false;
+            Application::GetInstance().StopListening();
+        });
+
+        // 保留开机阶段按 BOOT 进入配网的入口；对讲松手后也会产生单击事件，
+        // 但那时状态早已不是 Starting，不会触发任何对话切换。
+        boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
-                return;
-            }
-            app.ToggleChatState();
-        });
-
-        boot_button_.OnDoubleClick([this]() {
-            if (screen_off_) {
-                ToggleScreenOff();
-                return;
-            }
-            power_save_timer_->WakeUp();
-            if (volume_mode_) {
-                AdjustVolume(-10);
-                return;
-            }
-            ToggleScreenOff();
-        });
-
-        boot_button_.OnLongPress([this]() {
-            if (screen_off_) {
-                ToggleScreenOff();
-                return;
-            }
-            power_save_timer_->WakeUp();
-            if (volume_mode_) {
-                ExitVolumeMode();
-            } else {
-                EnterVolumeMode();
             }
         });
 
@@ -224,7 +180,7 @@ private:
 
 public:
     XINGZHI_CUBE_1_54TFT_WIFI() :
-        boot_button_(BOOT_BUTTON_GPIO, false, 800),
+        boot_button_(BOOT_BUTTON_GPIO),
         volume_up_button_(VOLUME_UP_BUTTON_GPIO),
         volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
         InitializePowerManager();

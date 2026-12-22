@@ -193,6 +193,7 @@ void AudioService::Stop() {
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
+        voice_processing_active_ = false;
         audio_encode_queue_.clear();
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
@@ -479,6 +480,7 @@ void AudioService::OpusCodecTask() {
         if (!audio_encode_queue_.empty()) {
             auto task = std::move(audio_encode_queue_.front());
             audio_encode_queue_.pop_front();
+            encode_in_flight_ = true;
             audio_queue_cv_.notify_all();
             lock.unlock();
 
@@ -536,6 +538,8 @@ void AudioService::OpusCodecTask() {
                          task.pcm.size(), encoder_frame_size_);
             }
             lock.lock();
+            encode_in_flight_ = false;
+            audio_queue_cv_.notify_all();
         }
     }
 
@@ -588,6 +592,13 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
     {
         /* Push the task to the encode queue */
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+
+        // EnableVoiceProcessing(false) closes this gate under the same lock before
+        // stopping the engine. A frame racing with the release is therefore either
+        // enqueued before the gate closes (and gets flushed) or dropped here.
+        if (type == kAudioTaskTypeEncodeToSendQueue && !voice_processing_active_) {
+            return;
+        }
 
         /* If the task is to send queue, we need to set the timestamp */
         if (type == kAudioTaskTypeEncodeToSendQueue && !timestamp_queue_.empty()) {
@@ -738,9 +749,17 @@ void AudioService::EnableVoiceProcessing(bool enable) {
                 esp_ae_rate_cvt_reset(input_resampler_);
             }
         }
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+            voice_processing_active_ = true;
+        }
         audio_engine_->EnableVoiceProcessing(true);
         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
     } else {
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+            voice_processing_active_ = false;
+        }
         if (audio_engine_initialized_) {
             audio_engine_->EnableVoiceProcessing(false);
         }
@@ -810,6 +829,13 @@ bool AudioService::IsIdle() {
 bool AudioService::IsPlaybackIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     return IsPlaybackDrainedLocked();
+}
+
+bool AudioService::WaitForEncodeDrain(uint32_t timeout_ms) {
+    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+    return audio_queue_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this]() {
+        return audio_encode_queue_.empty() && !encode_in_flight_;
+    });
 }
 
 void AudioService::ResetDecoder() {

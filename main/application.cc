@@ -262,17 +262,7 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
-            while (auto packet = audio_service_.PopPacketFromSendQueue()) {
-                if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
-                    // Drop the remaining packets. Leaving them in the queue would
-                    // stall the Opus codec task (it waits for queue space), which in
-                    // turn deadlocks the whole audio input pipeline, as no new
-                    // MAIN_EVENT_SEND_AUDIO event would ever be triggered again.
-                    while (audio_service_.PopPacketFromSendQueue())
-                        ;
-                    break;
-                }
-            }
+            DrainAudioSendQueue();
         }
 
         if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
@@ -828,6 +818,20 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
 
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
+void Application::DrainAudioSendQueue() {
+    while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+        if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
+            // Drop the remaining packets. Leaving them in the queue would
+            // stall the Opus codec task (it waits for queue space), which in
+            // turn deadlocks the whole audio input pipeline, as no new
+            // MAIN_EVENT_SEND_AUDIO event would ever be triggered again.
+            while (audio_service_.PopPacketFromSendQueue())
+                ;
+            break;
+        }
+    }
+}
+
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
 
@@ -871,8 +875,13 @@ void Application::HandleToggleChatEvent() {
 }
 
 void Application::ContinueOpenAudioChannel(ListeningMode mode) {
+    const bool manual = mode == kListeningModeManualStop;
     // Check state again in case it was changed during scheduling
     if (GetDeviceState() != kDeviceStateConnecting) {
+        if (manual) {
+            manual_listen_connecting_ = false;
+            manual_listen_stop_pending_ = false;
+        }
         return;
     }
 
@@ -882,6 +891,10 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 
     if (!protocol_->IsAudioChannelOpened()) {
         if (!protocol_->OpenAudioChannel()) {
+            if (manual) {
+                manual_listen_connecting_ = false;
+                manual_listen_stop_pending_ = false;
+            }
             // Return to idle so the device is not stuck in the connecting
             // state (not every failure path reports a network error)
             SetDeviceState(kDeviceStateIdle);
@@ -889,6 +902,19 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
         }
     }
 
+    if (manual && manual_listen_stop_pending_) {
+        // The button was already released while the channel was still opening.
+        // Never start microphone streaming for that cancelled press.
+        manual_listen_connecting_ = false;
+        manual_listen_stop_pending_ = false;
+        ESP_LOGI(TAG, "Press-to-talk released before connect completed, cancelling");
+        protocol_->CloseAudioChannel();
+        SetDeviceState(kDeviceStateIdle);
+        return;
+    }
+    if (manual) {
+        manual_listen_connecting_ = false;
+    }
     SetListeningMode(mode);
 }
 
@@ -916,6 +942,8 @@ void Application::HandleStartListeningEvent() {
 
     if (state == kDeviceStateIdle) {
         if (!protocol_->IsAudioChannelOpened()) {
+            manual_listen_connecting_ = true;
+            manual_listen_stop_pending_ = false;
             SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
             Schedule([this]() { ContinueOpenAudioChannel(kListeningModeManualStop); });
@@ -937,7 +965,22 @@ void Application::HandleStopListeningEvent() {
         audio_service_.EnableAudioTesting(false);
         SetDeviceState(kDeviceStateWifiConfiguring);
         return;
+    } else if (state == kDeviceStateConnecting && manual_listen_connecting_) {
+        // Manual listening is still opening its audio channel; the pending
+        // ContinueOpenAudioChannel() must not enter Listening after this release.
+        manual_listen_stop_pending_ = true;
     } else if (state == kDeviceStateListening) {
+        // End-of-utterance for press-to-talk. Stop producing uplink audio first,
+        // let the encoder finish any captured frames, and put them on the wire
+        // before the control message that tells the server the turn has ended.
+        // This keeps the same Opus streaming path as normal listening; only the
+        // order of the final frames and the stop command is made deterministic.
+        audio_service_.EnableVoiceProcessing(false);
+        constexpr uint32_t kEncodeDrainTimeoutMs = 300;
+        if (!audio_service_.WaitForEncodeDrain(kEncodeDrainTimeoutMs)) {
+            ESP_LOGW(TAG, "Timed out draining encoder before stop listening");
+        }
+        DrainAudioSendQueue();
         if (protocol_) {
             protocol_->SendStopListening();
         }
