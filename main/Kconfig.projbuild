@@ -688,6 +688,9 @@ choice BOARD_TYPE
     config BOARD_TYPE_ZHENGCHEN_CAM
         bool "Zhengchen AI Camera Wi-Fi (征辰科技)"
         depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_ZUOWEI_C3_REALTIME_LCD_MP
+        bool "Zuowei C3 Realtime LCD MP"
+        depends on IDF_TARGET_ESP32C3
 endchoice
 
 config RESPEAKER_I2S_EXTERNAL_CLOCK_48K

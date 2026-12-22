@@ -977,6 +977,13 @@ elseif(CONFIG_BOARD_TYPE_LC_S3_WIFI_1_54TFT)
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)
     set(BUILTIN_ICON_FONT font_material_symbols_20_4)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
+elseif(CONFIG_BOARD_TYPE_ZUOWEI_C3_REALTIME_LCD_MP)
+    set(BOARD_DIR "zuowei/mz01-c3-lcd-mp")
+    set(BUILTIN_TEXT_FONT font_noto_sans_basic_16_4)
+    set(BUILTIN_ICON_FONT font_material_symbols_16_4)
+    set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
+    list(APPEND SOURCES "audio/codecs/vb6824_audio_codec.cc" "vendor/vb6824/vb6824.c")
+    list(APPEND INCLUDE_DIRS "vendor/vb6824")
 endif()
 
 if(NOT BOARD_DIR AND NOT CMAKE_BUILD_EARLY_EXPANSION)
@@ -1258,7 +1265,7 @@ if(IDF_TARGET STREQUAL "esp32s3")
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA esp_driver_usb_serial_jtag)
 endif()
 # 白日梦话 S3 的音频走 VB6824 语音芯片：驱动为源码 + 预编译语音引擎库（内联在 main/vendor）。
-if(CONFIG_BOARD_TYPE_MENGHUA_S3_WIFI)
+if(CONFIG_BOARD_TYPE_MENGHUA_S3_WIFI OR CONFIG_BOARD_TYPE_ZUOWEI_C3_REALTIME_LCD_MP)
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA esp_ringbuf)
 endif()
 idf_component_register(SRCS ${SOURCES}
@@ -1280,6 +1287,7 @@ idf_component_register(SRCS ${SOURCES}
                         esp_driver_jpeg
                         esp_driver_ppa
                         esp_driver_tsens
+                        esp_ringbuf
                         esp_app_format
                         app_update
                         spi_flash
@@ -1298,6 +1306,18 @@ idf_component_register(SRCS ${SOURCES}
 if(CONFIG_BOARD_TYPE_MENGHUA_S3_WIFI)
     add_prebuilt_library(vb6824_vbota "${CMAKE_CURRENT_SOURCE_DIR}/vendor/vb6824/libesp32s3.a")
     target_link_libraries(${COMPONENT_LIB} PRIVATE vb6824_vbota)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE
+        CONFIG_VB6824_UART_PORT=1
+        CONFIG_VB6824_TYPE_OPUS_16K_20MS_PCM_16K=1
+        CONFIG_VB6824_UART_TASK_STACK_SIZE=4096
+        CONFIG_VB6824_SEND_USE_TASK=1
+        CONFIG_VB6824_SEND_TASK_STACK_SIZE=2048
+    )
+endif()
+# Zuowei C3 使用同一套 VB6824 命令驱动，语音引擎库为 RISC-V 版本。
+if(CONFIG_BOARD_TYPE_ZUOWEI_C3_REALTIME_LCD_MP)
+    add_prebuilt_library(vb6824_vbota_c3 "${CMAKE_CURRENT_SOURCE_DIR}/vendor/vb6824/libesp32c3.a")
+    target_link_libraries(${COMPONENT_LIB} PRIVATE vb6824_vbota_c3)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE
         CONFIG_VB6824_UART_PORT=1
         CONFIG_VB6824_TYPE_OPUS_16K_20MS_PCM_16K=1

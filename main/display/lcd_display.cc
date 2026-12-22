@@ -99,7 +99,7 @@ LcdDisplay::LcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_
 
 SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                              int width, int height, int offset_x, int offset_y, bool mirror_x,
-                             bool mirror_y, bool swap_xy)
+                             bool mirror_y, bool swap_xy, lv_display_rotation_t rotation)
     : LcdDisplay(panel_io, panel, width, height) {
     // draw white
     std::vector<uint16_t> buffer(width_, 0xFFFF);
@@ -205,6 +205,10 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
     if (display_ == nullptr) {
         ESP_LOGE(TAG, "Failed to add display");
         return;
+    }
+    if (rotation != LV_DISPLAY_ROTATION_0) {
+        // 使用 esp_lcd 面板硬件旋转；ST7789 的 240x320 GRAM 需要配合 offset。
+        lv_display_set_rotation(display_, rotation);
     }
 
     if (offset_x != 0 || offset_y != 0) {
