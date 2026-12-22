@@ -31,6 +31,11 @@ idf.py menuconfig     # Xiaozhi Assistant -> Board Type -> Waveshare ESP32-S3-To
 idf.py build flash monitor
 ```
 
+# 服务端
+
+本板卡不覆盖 `CONFIG_OTA_URL`，使用 `main/Kconfig.projbuild` 的官方默认地址 `https://api.tenclass.net/xiaozhi/ota/`。
+设备 NVS 里已保存的 `wifi/ota_url` 优先级更高，之前写过自定义地址的旧设备需清空 NVS 或在配网页清空自定义 OTA URL，才会走官方默认地址。
+
 ---
 
 # 本 fork 追加的功能
@@ -58,19 +63,21 @@ CST816 由上游的 `esp_lcd_touch_new_i2c_cst816s` + `lvgl_port_add_touch` 采�
 | 手势 | 面板关闭时 | 面板打开时 |
 | --- | --- | --- |
 | 单击 | 切换对话状态（`ToggleChatState`） | 忽略 |
-| 下滑 | 打开设置面板 | 关闭设置面板 |
-| 上滑 | **刻意忽略**（点击已经能切对话，避免重复） | 忽略 |
+| 下滑 | 打开设置面板 | 忽略（关闭请上滑） |
+| 上滑 | **刻意忽略**（点击已经能切对话，避免重复） | 关闭设置面板 |
 | 左右滑（≥40 px 且横向占主导） | 切换明/暗主题 | 忽略 |
 
 - 点击判定在 indev 层做：位移 < 15 px、时长 < 700 ms 才算单击。
-- **按下点落在控件上一律不算手势**（音量/亮度滑条、AEC 开关、按钮行都有 12 px 容差），
-  这样在滑条上横着拖不会误切主题。
-- 设置面板：AEC 开关（`#if CONFIG_USE_DEVICE_AEC`）、音量滑条、亮度滑条、配网 / 关机 / 关闭三个按钮。
+- 设置页打开时，**上滑（上移 ≥ 40 px 且竖向占主导）优先于控件命中区**：无论从滑条、按钮还是空白处起手都能关闭面板；下滑仍忽略。被识别为滑动的那次松手会停掉 LVGL 的 `SHORT_CLICKED` / `CLICKED` 派发，避免上滑从「关机」键起手时触发关机。左右拖滑条仍归控件。
+- 页面关闭时，按下点落在控件上的情况不存在；打开时短点仍由控件处理（音量/亮度滑条、AEC、按钮行有 12 px 容差）。
+- 设置面板：音量 / 亮度 / 息屏 / 自动关机四条滑条，AEC 按钮，配网 / 关机按钮。顶部「设 置」标题已删除；四行 40 px 滑条 + 40 px 按钮行 + 6 px 行距（上下内边距各 6 px）共 236 px，正好放进 240 px 面板。
   - 音量只在**松手**时应用一次（`AudioCodec::SetOutputVolume` 每次都写 NVS，不能连续调用）；
   - 亮度实时生效，松手时写 NVS `display/brightness`。
-  - 滑条是 160×14、旋钮 22×22 圆角、`ext_click_area` 16，并且**整行都可点可拖**：LVGL 9.5 的 slider
+  - 滑条为 110×14（自动关机行为 84×14，给四字标签留空间）、旋钮 22×22 圆角、`ext_click_area` 16，并且**整行都可点可拖**：LVGL 9.5 的 slider
     做了「只认旋钮」的高级命中测试（`lv_slider.c` 的 `LV_EVENT_HIT_TEST`），点轨道根本不会进 widget，
-    所以由行对象接管 `PRESSED` / `PRESSING` / `RELEASED`，按触摸点 x 反算值再回写给滑条。
+    所以由行对象接管 `PRESSING` / `RELEASED`：确认横向拖动（≥ 15 px）后才按触摸点 x 改值，短点轨道在松手时取值，
+    竖向上滑不会改值。
+  - 「自动关机」滑条范围 0–30 分钟（0 显示 `OFF`，缺省 5 分钟），松手写 NVS `display/auto_off_min`，从下一次熄屏起生效。
 
 ## 小屏消息区（`CONFIG_DISPLAY_COMPACT_CHAT_BAND`）
 
@@ -99,8 +106,9 @@ CST816 由上游的 `esp_lcd_touch_new_i2c_cst816s` + `lvgl_port_add_touch` 采�
 
 ## 省电
 
-`PowerSaveTimer(-1, 60, 300)`：60 秒无活动背光降到 20（表情切 `sleepy`），300 秒直接关机。
-`cpu_max_freq = -1` 表示**不降频、不关麦、不关唤醒词**。定时器只在**放电**时启用，插着 USB 永远不变暗/关机。
+- `PowerSaveTimer(-1, 60, -1)`：60 秒无活动后熄屏。熄屏时背光归零、LCD 面板 `DISP OFF`、暂停 LVGL 显示刷新并跳过状态栏 UI 更新（电池/充电轮询保留），触摸唤醒后恢复并整屏刷新。
+- `CONFIG_PM_ENABLE=y` + `esp_pm_configure`：两档固定频率——亮屏 240/240 MHz，熄屏 160/160 MHz（`min == max`，不做动态调频）；`light_sleep_enable = false`，不关麦、不关唤醒词。
+- 自动关机：设置页「自动关机」滑条设置（`display/auto_off_min`，0–30 分钟，0 = `OFF`，缺省 5 分钟），从**熄屏那一刻**起算；到期且仍在放电、设备空闲、没有媒体播放/对话/音频通道占用时，拉低 `BATTERY_EN_PIN` 关机。充电时定时器停用。
 
 ## 已知问题
 

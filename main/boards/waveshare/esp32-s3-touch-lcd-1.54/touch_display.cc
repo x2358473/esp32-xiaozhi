@@ -18,11 +18,15 @@ constexpr uint32_t kDoubleTapMaxIntervalMs = 400;
 constexpr int32_t kDoubleTapMaxDistance = 28;
 constexpr int32_t kSwipeMinDistance = 40;
 
-// 6 + 26 (title) + 4 + 40 * 3 + 4 * 2 + 40 (buttons) + 6 leaves room on a 240px panel,
-// so the panel never scrolls and a slightly dragging tap still reaches its widget.
+// The title was removed to make room for the auto power-off row: 6 top/bottom +
+// 40 * 5 rows + 6 * 4 gaps = 236 px fits the 240px panel, so the panel never
+// scrolls and a slightly dragging tap still reaches its widget.
 constexpr int32_t kSettingRowHeight = 40;
 constexpr int32_t kSettingPanelPadding = 6;
+constexpr int32_t kSettingPanelGap = 6;
 constexpr int32_t kSliderWidth = 110;
+// The four-character "自动关机" caption needs the extra left margin.
+constexpr int32_t kAutoPowerOffSliderWidth = 84;
 constexpr int32_t kSliderHeight = 14;
 constexpr int32_t kKnobSize = 22;
 constexpr int32_t kSliderExtClickArea = 16;
@@ -82,11 +86,59 @@ void TouchLcdDisplay::SetupUI() {
         if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
             lv_indev_add_event_cb(indev, IndevEventCb, LV_EVENT_PRESSED, this);
             lv_indev_add_event_cb(indev, IndevEventCb, LV_EVENT_RELEASED, this);
+            lv_indev_add_event_cb(indev, IndevEventCb, LV_EVENT_SHORT_CLICKED, this);
+            lv_indev_add_event_cb(indev, IndevEventCb, LV_EVENT_CLICKED, this);
         }
         indev = lv_indev_get_next(indev);
     }
 
     touch_events_registered_ = true;
+}
+
+void TouchLcdDisplay::SetScreenOff(bool off) {
+    DisplayLockGuard lock(this);
+    if (screen_off_ == off) {
+        return;
+    }
+    screen_off_ = off;
+
+    lv_timer_t* refresh_timer = display_ ? lv_display_get_refr_timer(display_) : nullptr;
+    if (refresh_timer != nullptr) {
+        if (off) {
+            lv_timer_pause(refresh_timer);
+        } else {
+            lv_timer_resume(refresh_timer);
+        }
+    }
+
+    esp_err_t err = esp_lcd_panel_disp_on_off(panel_, !off);
+    if (err == ESP_ERR_NOT_SUPPORTED) {
+        ESP_LOGW(TAG, "Panel does not support disp_on_off; screen %s", off ? "off" : "on");
+    } else if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Panel %s failed: %s", off ? "off" : "on", esp_err_to_name(err));
+    }
+
+    if (!off) {
+        LvglDisplay::UpdateStatusBar(true);
+        lv_obj_t* screen = lv_screen_active();
+        if (screen != nullptr) {
+            lv_obj_invalidate(screen);
+        }
+    }
+    ESP_LOGI(TAG, "Screen %s", off ? "off" : "on");
+}
+
+void TouchLcdDisplay::UpdateStatusBar(bool update_all) {
+    if (!screen_off_) {
+        LvglDisplay::UpdateStatusBar(update_all);
+        return;
+    }
+    // The board uses GetBatteryLevel() to notice charging/unplugging while the
+    // screen is off, so keep polling its side effect without touching LVGL.
+    int level;
+    bool charging;
+    bool discharging;
+    Board::GetInstance().GetBatteryLevel(level, charging, discharging);
 }
 
 void TouchLcdDisplay::IndevEventCb(lv_event_t* e) {
@@ -99,10 +151,13 @@ void TouchLcdDisplay::IndevEventCb(lv_event_t* e) {
         return;
     }
 
-    if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
         lv_indev_get_point(indev, &self->press_point_);
         self->press_tick_ = lv_tick_get();
         self->press_on_control_ = self->IsPressOnControl(self->press_point_);
+        self->swallow_click_ = false;
+        self->slider_drag_active_ = false;
         // Any touch while the panel is dimmed has to bring it back first.
         if (self->wake_handler_) {
             self->wake_handler_();
@@ -110,28 +165,52 @@ void TouchLcdDisplay::IndevEventCb(lv_event_t* e) {
         return;
     }
 
-    lv_point_t point;
-    lv_indev_get_point(indev, &point);
-    self->HandleIndevReleased(point);
+    if (code == LV_EVENT_RELEASED) {
+        lv_point_t point;
+        lv_indev_get_point(indev, &point);
+        if (self->HandleIndevReleased(point)) {
+            lv_indev_stop_processing(indev);
+        }
+        return;
+    }
+
+    // LVGL sends these after RELEASED. A swipe is not a tap on the control under
+    // the finger, so stop them before they reach a button.
+    if ((code == LV_EVENT_SHORT_CLICKED || code == LV_EVENT_CLICKED) && self->swallow_click_) {
+        lv_indev_stop_processing(indev);
+    }
 }
 
-void TouchLcdDisplay::HandleIndevReleased(const lv_point_t& point) {
+bool TouchLcdDisplay::HandleIndevReleased(const lv_point_t& point) {
     int32_t dx = point.x - press_point_.x;
     int32_t dy = point.y - press_point_.y;
     int32_t adx = LV_ABS(dx);
     int32_t ady = LV_ABS(dy);
     uint32_t elapsed = lv_tick_elaps(press_tick_);
 
-    // A drag that started on a slider, a switch or a button belongs to that widget.
-    if (press_on_control_) {
-        return;
+    bool panel_open = (setting_box_ != nullptr);
+
+    // While the panel is open an upward swipe takes priority over the control
+    // hit area: the rows cover almost the whole screen, so otherwise there is
+    // nowhere to start the close gesture. A horizontal slider drag is excluded.
+    if (panel_open && !slider_drag_active_ && dy <= -kSwipeMinDistance && ady > adx) {
+        swallow_click_ = true;
+        ESP_LOGI(TAG, "Swipe up, close settings");
+        CloseSettingBox();
+        return true;
     }
 
-    bool panel_open = (setting_box_ != nullptr);
+    // A drag that started on a slider, a switch or a button belongs to that widget.
+    if (press_on_control_) {
+        if (adx >= kTapMaxDistance || ady >= kTapMaxDistance) {
+            swallow_click_ = true;
+        }
+        return false;
+    }
 
     if (adx < kTapMaxDistance && ady < kTapMaxDistance) {
         if (panel_open || elapsed > kTapMaxDurationMs) {
-            return;
+            return false;
         }
         // Only a double tap toggles the conversation. A single tap used to fire on every
         // swipe that stopped a few pixels early, which made the device impossible to use.
@@ -143,17 +222,19 @@ void TouchLcdDisplay::HandleIndevReleased(const lv_point_t& point) {
             has_last_tap_ = false;
             ESP_LOGI(TAG, "Double tap at (%d,%d), toggle chat", point.x, point.y);
             Application::GetInstance().ToggleChatState();
-            return;
+            return false;
         }
         has_last_tap_ = true;
         last_tap_tick_ = lv_tick_get();
         last_tap_point_ = point;
         ESP_LOGI(TAG, "Tap at (%d,%d), waiting for a second tap", point.x, point.y);
-        return;
+        return false;
     }
 
+    // Past the tap margin this is a drag, never a button click.
+    swallow_click_ = true;
     if (adx < kSwipeMinDistance && ady < kSwipeMinDistance) {
-        return;  // neither a tap nor a long enough swipe
+        return false;  // neither a tap nor a long enough swipe
     }
     has_last_tap_ = false;
 
@@ -161,25 +242,22 @@ void TouchLcdDisplay::HandleIndevReleased(const lv_point_t& point) {
         // Horizontal swipe. Inside the panel it does nothing: it used to be the
         // reason a slider drag switched the theme.
         if (panel_open) {
-            return;
+            return false;
         }
         ESP_LOGI(TAG, "Swipe %s, switch theme", dx > 0 ? "right" : "left");
         ToggleTheme();
-        return;
+        return false;
     }
 
     if (dy > 0) {
-        if (panel_open) {
-            ESP_LOGI(TAG, "Swipe down, close settings");
-            CloseSettingBox();
-        } else {
+        if (!panel_open) {
             ESP_LOGI(TAG, "Swipe down, open settings");
             OpenSettingBox();
         }
-        return;
+        return false;
     }
-
-    // Swipe up is deliberately ignored: a double tap toggles the chat.
+    // Up-swipe outside the panel is deliberately ignored: a double tap toggles the chat.
+    return false;
 }
 
 bool TouchLcdDisplay::IsPressOnControl(const lv_point_t& point) const {
@@ -192,18 +270,36 @@ bool TouchLcdDisplay::IsPressOnControl(const lv_point_t& point) const {
     // widget and the gesture surface.
     if (PointInObj(volume_row_, point, kControlHitMargin) ||
         PointInObj(brightness_row_, point, kControlHitMargin) ||
-        PointInObj(sleep_row_, point, kControlHitMargin)) {
+        PointInObj(sleep_row_, point, kControlHitMargin) ||
+        PointInObj(auto_power_off_row_, point, kControlHitMargin)) {
         return true;
     }
     if (PointInObj(volume_slider_, point, kControlHitMargin) ||
         PointInObj(brightness_slider_, point, kControlHitMargin) ||
-        PointInObj(sleep_slider_, point, kControlHitMargin)) {
+        PointInObj(sleep_slider_, point, kControlHitMargin) ||
+        PointInObj(auto_power_off_slider_, point, kControlHitMargin)) {
         return true;
     }
     if (PointInObj(aec_button_, point, kControlHitMargin)) {
         return true;
     }
     return PointInObj(button_row_, point, kControlHitMargin);
+}
+
+lv_obj_t* TouchLcdDisplay::SliderFromRow(lv_obj_t* row) const {
+    if (row == volume_row_) {
+        return volume_slider_;
+    }
+    if (row == brightness_row_) {
+        return brightness_slider_;
+    }
+    if (row == sleep_row_) {
+        return sleep_slider_;
+    }
+    if (row == auto_power_off_row_) {
+        return auto_power_off_slider_;
+    }
+    return nullptr;
 }
 
 void TouchLcdDisplay::SetSliderFromPoint(lv_obj_t* slider, const lv_point_t& point) {
@@ -230,21 +326,54 @@ void TouchLcdDisplay::SetSliderFromPoint(lv_obj_t* slider, const lv_point_t& poi
 }
 
 void TouchLcdDisplay::SliderRowPressCb(lv_event_t* e) {
-    auto slider = static_cast<lv_obj_t*>(lv_event_get_user_data(e));
+    auto self = static_cast<TouchLcdDisplay*>(lv_event_get_user_data(e));
     lv_indev_t* indev = lv_indev_active();
-    if (slider == nullptr || indev == nullptr) {
+    if (self == nullptr || indev == nullptr) {
+        return;
+    }
+    lv_obj_t* slider = self->SliderFromRow(lv_event_get_current_target_obj(e));
+    if (slider == nullptr) {
         return;
     }
     lv_point_t point;
     lv_indev_get_point(indev, &point);
+    if (!self->slider_drag_active_) {
+        int32_t dx = point.x - self->press_point_.x;
+        int32_t dy = point.y - self->press_point_.y;
+        // Do not touch the value until the movement is clearly a horizontal
+        // drag; a vertical swipe that starts on a row must leave it alone.
+        if (LV_ABS(dx) < kTapMaxDistance || LV_ABS(dx) <= LV_ABS(dy)) {
+            return;
+        }
+        self->slider_drag_active_ = true;
+    }
     SetSliderFromPoint(slider, point);
 }
 
 void TouchLcdDisplay::SliderRowReleasedCb(lv_event_t* e) {
-    auto slider = static_cast<lv_obj_t*>(lv_event_get_user_data(e));
+    auto self = static_cast<TouchLcdDisplay*>(lv_event_get_user_data(e));
+    if (self == nullptr) {
+        return;
+    }
+    lv_obj_t* slider = self->SliderFromRow(lv_event_get_current_target_obj(e));
     if (slider == nullptr) {
         return;
     }
+    if (!self->slider_drag_active_) {
+        lv_indev_t* indev = lv_indev_active();
+        if (indev == nullptr) {
+            return;
+        }
+        lv_point_t point;
+        lv_indev_get_point(indev, &point);
+        int32_t dx = point.x - self->press_point_.x;
+        int32_t dy = point.y - self->press_point_.y;
+        if (LV_ABS(dx) >= kTapMaxDistance || LV_ABS(dy) >= kTapMaxDistance) {
+            return;  // a swipe, not a tap on the track
+        }
+        SetSliderFromPoint(slider, point);
+    }
+    self->slider_drag_active_ = false;
     // Let the slider handlers commit the value (volume writes NVS, brightness persists).
     lv_obj_send_event(slider, LV_EVENT_RELEASED, nullptr);
 }
@@ -280,17 +409,11 @@ void TouchLcdDisplay::OpenSettingBox() {
     lv_obj_set_style_text_color(setting_box_, theme->text_color(), 0);
     lv_obj_set_style_text_font(setting_box_, text_font, 0);
     lv_obj_set_style_pad_all(setting_box_, kSettingPanelPadding, 0);
-    lv_obj_set_style_pad_row(setting_box_, 8, 0);
+    lv_obj_set_style_pad_row(setting_box_, kSettingPanelGap, 0);
     lv_obj_set_flex_flow(setting_box_, LV_FLEX_FLOW_COLUMN);
     // The rows are laid out to fit 240px exactly: a scrollable panel turns every slightly
     // moving tap into a scroll and the widget under the finger never sees the click.
     lv_obj_set_scroll_dir(setting_box_, LV_DIR_NONE);
-
-    // Title
-    lv_obj_t* title = lv_label_create(setting_box_);
-    lv_label_set_text(title, "设 置");
-    lv_obj_set_width(title, lv_pct(100));
-    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
 
     {
         volume_row_ = CreateRow(setting_box_, kSettingRowHeight);
@@ -395,6 +518,35 @@ void TouchLcdDisplay::OpenSettingBox() {
     }
 
     {
+        auto_power_off_row_ = CreateRow(setting_box_, kSettingRowHeight);
+        lv_obj_t* label = lv_label_create(auto_power_off_row_);
+        lv_label_set_text(label, "自动关机");
+        lv_obj_align(label, LV_ALIGN_LEFT_MID, 2, 0);
+
+        int auto_power_off_minutes = GetAutoPowerOffMinutes();
+
+        auto_power_off_value_label_ = lv_label_create(auto_power_off_row_);
+        SetSmallFont(auto_power_off_value_label_);
+        lv_obj_align(auto_power_off_value_label_, LV_ALIGN_RIGHT_MID, -2, 0);
+        SetSleepValueLabel(auto_power_off_value_label_, auto_power_off_minutes);
+
+        auto_power_off_slider_ = lv_slider_create(auto_power_off_row_);
+        lv_obj_set_size(auto_power_off_slider_, kAutoPowerOffSliderWidth, kSliderHeight);
+        lv_obj_align(auto_power_off_slider_, LV_ALIGN_RIGHT_MID, -kValueLabelGap, 0);
+        lv_obj_set_style_width(auto_power_off_slider_, kKnobSize, LV_PART_KNOB);
+        lv_obj_set_style_height(auto_power_off_slider_, kKnobSize, LV_PART_KNOB);
+        lv_obj_set_style_radius(auto_power_off_slider_, LV_RADIUS_CIRCLE, LV_PART_KNOB);
+        lv_slider_set_range(auto_power_off_slider_, 0, kAutoPowerOffMaxMinutes);
+        lv_slider_set_value(auto_power_off_slider_, auto_power_off_minutes, LV_ANIM_OFF);
+        lv_obj_set_ext_click_area(auto_power_off_slider_, kSliderExtClickArea);
+        lv_obj_add_event_cb(auto_power_off_slider_, AutoPowerOffSliderValueCb,
+                            LV_EVENT_VALUE_CHANGED, this);
+        lv_obj_add_event_cb(auto_power_off_slider_, AutoPowerOffSliderReleasedCb,
+                            LV_EVENT_RELEASED, this);
+        AttachSliderRow(auto_power_off_row_, auto_power_off_slider_);
+    }
+
+    {
         button_row_ = CreateRow(setting_box_, kSettingRowHeight);
         lv_obj_set_flex_flow(button_row_, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(button_row_, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER,
@@ -418,16 +570,20 @@ void TouchLcdDisplay::CloseSettingBox() {
     // event for, so hand it to LVGL's deferred delete.
     lv_obj_delete_async(setting_box_);
     setting_box_ = nullptr;
+    slider_drag_active_ = false;
     button_row_ = nullptr;
     volume_row_ = nullptr;
     brightness_row_ = nullptr;
     sleep_row_ = nullptr;
+    auto_power_off_row_ = nullptr;
     volume_slider_ = nullptr;
     brightness_slider_ = nullptr;
     sleep_slider_ = nullptr;
+    auto_power_off_slider_ = nullptr;
     volume_value_label_ = nullptr;
     brightness_value_label_ = nullptr;
     sleep_value_label_ = nullptr;
+    auto_power_off_value_label_ = nullptr;
     aec_button_ = nullptr;
 }
 
@@ -438,9 +594,8 @@ void TouchLcdDisplay::AttachSliderRow(lv_obj_t* row, lv_obj_t* slider) {
     // The row is the hit surface: LVGL's slider only reacts on the knob, so pressing
     // the track would otherwise do nothing at all.
     lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(row, SliderRowPressCb, LV_EVENT_PRESSED, slider);
-    lv_obj_add_event_cb(row, SliderRowPressCb, LV_EVENT_PRESSING, slider);
-    lv_obj_add_event_cb(row, SliderRowReleasedCb, LV_EVENT_RELEASED, slider);
+    lv_obj_add_event_cb(row, SliderRowPressCb, LV_EVENT_PRESSING, this);
+    lv_obj_add_event_cb(row, SliderRowReleasedCb, LV_EVENT_RELEASED, this);
 }
 
 lv_obj_t* TouchLcdDisplay::CreateRow(lv_obj_t* parent, int32_t height) {
@@ -513,6 +668,15 @@ void TouchLcdDisplay::LoadSleepMinutes(int& minutes) const {
     minutes = value;
 }
 
+int TouchLcdDisplay::GetAutoPowerOffMinutes() const {
+    auto settings = Settings("display", false);
+    int value = settings.GetInt("auto_off_min", kAutoPowerOffDefaultMinutes);
+    if (value < 0 || value > kAutoPowerOffMaxMinutes) {
+        value = kAutoPowerOffDefaultMinutes;
+    }
+    return value;
+}
+
 void TouchLcdDisplay::UpdateAecButtonColor() {
     if (aec_button_ == nullptr) {
         return;
@@ -553,6 +717,22 @@ void TouchLcdDisplay::SleepSliderReleasedCb(lv_event_t* e) {
     auto settings = Settings("wifi", true);
     settings.SetInt("sleep_dim_min", minutes);
     ESP_LOGI(TAG, "Sleep dim timeout set to %d minute(s)", minutes);
+}
+
+void TouchLcdDisplay::AutoPowerOffSliderValueCb(lv_event_t* e) {
+    auto self = static_cast<TouchLcdDisplay*>(lv_event_get_user_data(e));
+    if (self == nullptr) {
+        return;
+    }
+    SetSleepValueLabel(self->auto_power_off_value_label_,
+                       lv_slider_get_value(lv_event_get_target_obj(e)));
+}
+
+void TouchLcdDisplay::AutoPowerOffSliderReleasedCb(lv_event_t* e) {
+    int minutes = lv_slider_get_value(lv_event_get_target_obj(e));
+    auto settings = Settings("display", true);
+    settings.SetInt("auto_off_min", minutes);
+    ESP_LOGI(TAG, "Auto power off timeout set to %d minute(s)", minutes);
 }
 
 void TouchLcdDisplay::VolumeSliderCb(lv_event_t* e) {

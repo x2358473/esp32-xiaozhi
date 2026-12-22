@@ -17,6 +17,7 @@
 #include <esp_lcd_panel_ops.h>
 
 #include <esp_timer.h>
+#include <esp_pm.h>
 
 #include "power_save_timer.h"
 #include "assets/lang_config.h"
@@ -54,6 +55,12 @@ public:
 
 class CustomBoard : public WifiBoard {
 private:
+    // Active and screen-off use fixed CPU frequencies (max == min): dynamic DFS
+    // between 240/160 MHz destabilized the LVGL/display path when opening settings.
+    static constexpr int kCpuMaxMhz = 240;
+    static constexpr int kCpuMinMhz = 240;
+    static constexpr int kCpuPowerSaveMhz = 160;
+
     CustomButton pwr_button_;
     CustomButton volume_up_button_;
     CustomButton volume_down_button_;
@@ -61,6 +68,48 @@ private:
     TouchLcdDisplay* display_;
     PowerManager* power_manager_ = nullptr;
     PowerSaveTimer* power_save_timer_ = nullptr;
+    esp_timer_handle_t auto_power_off_timer_ = nullptr;
+
+    void SetCpuFrequencyLimit(int max_mhz, int min_mhz) {
+#if CONFIG_PM_ENABLE
+        esp_pm_config_t pm_config = {};
+        pm_config.max_freq_mhz = max_mhz;
+        pm_config.min_freq_mhz = min_mhz;
+        // Keep I2S/AFE feeding uninterrupted: adjust frequency only, never light sleep.
+        pm_config.light_sleep_enable = false;
+        esp_err_t err = esp_pm_configure(&pm_config);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "esp_pm_configure(%d/%d MHz) failed: %s", max_mhz, min_mhz,
+                     esp_err_to_name(err));
+        }
+#else
+        (void)max_mhz;
+        (void)min_mhz;
+#endif
+    }
+
+    void PowerOffIfIdle() {
+        if (power_manager_ == nullptr || power_manager_->IsCharging() ||
+            !power_manager_->IsDischarging()) {
+            ESP_LOGI(TAG, "Auto power off skipped: charging");
+            return;
+        }
+        if (display_ == nullptr || !display_->IsScreenOff()) {
+            ESP_LOGI(TAG, "Auto power off skipped: screen is on");
+            return;
+        }
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() != kDeviceStateIdle || app.IsMediaPlaybackActive()) {
+            ESP_LOGI(TAG, "Auto power off skipped: device is busy");
+            return;
+        }
+        if (!app.GetAudioService().IsIdle() || !app.CanEnterSleepMode()) {
+            ESP_LOGI(TAG, "Auto power off skipped: audio or protocol busy");
+            return;
+        }
+        ESP_LOGI(TAG, "Auto power off after screen-off timeout");
+        power_manager_->PowerOff();
+    }
 
     void InitializePowerManager() {
         power_manager_ = new PowerManager(BATTERY_CHARGING_PIN, BATTERY_ADC_PIN, BATTERY_EN_PIN);
@@ -68,21 +117,43 @@ private:
     }
 
     void InitializePowerSaveTimer() {
-        // Screen off only: the panel now owns the "息屏" timeout (0-30 min), and a 5 minute
-        // auto power off would cut the device off long before a longer timeout expires.
+        // Screen-off timeout is user configurable (0-30 min); auto power-off is
+        // also configurable (0 disables it) and counted from the moment the screen
+        // goes off, so the two do not conflict.
         power_save_timer_ = new PowerSaveTimer(-1, 60, -1);
+        esp_timer_create_args_t auto_power_off_args = {
+            .callback =
+                [](void* arg) {
+                    static_cast<CustomBoard*>(arg)->PowerOffIfIdle();
+                },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "auto_power_off",
+            .skip_unhandled_events = true,
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&auto_power_off_args, &auto_power_off_timer_));
+
+        SetCpuFrequencyLimit(kCpuMaxMhz, kCpuMinMhz);
         power_save_timer_->OnEnterSleepMode([this]() {
-            auto display = GetDisplay();
-            display->SetChatMessage("system", "");
-            display->SetEmotion("sleepy");
-            // Fully dark instead of dimmed: the screen timeout is now user configurable
-            // from the settings panel, so "asleep" has to look like the screen is off.
+            display_->SetChatMessage("system", "");
+            display_->SetEmotion("sleepy");
             GetBacklight()->SetBrightness(0);
+            display_->SetScreenOff(true);
+            SetCpuFrequencyLimit(kCpuPowerSaveMhz, kCpuPowerSaveMhz);
+            int auto_power_off_minutes = display_->GetAutoPowerOffMinutes();
+            ESP_LOGI(TAG, "Auto power off timeout: %d minute(s)", auto_power_off_minutes);
+            esp_timer_stop(auto_power_off_timer_);
+            if (auto_power_off_minutes > 0) {
+                esp_timer_start_once(auto_power_off_timer_,
+                                     (uint64_t)auto_power_off_minutes * 60ULL * 1000000ULL);
+            }
         });
         power_save_timer_->OnExitSleepMode([this]() {
-            auto display = GetDisplay();
-            display->SetChatMessage("system", "");
-            display->SetEmotion("neutral");
+            esp_timer_stop(auto_power_off_timer_);
+            SetCpuFrequencyLimit(kCpuMaxMhz, kCpuMinMhz);
+            display_->SetChatMessage("system", "");
+            display_->SetEmotion("neutral");
+            display_->SetScreenOff(false);
             GetBacklight()->RestoreBrightness();
         });
         power_save_timer_->SetEnabled(true);
