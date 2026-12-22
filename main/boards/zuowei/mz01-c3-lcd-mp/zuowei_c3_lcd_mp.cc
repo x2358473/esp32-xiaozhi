@@ -189,7 +189,8 @@ public:
     ZuoweiC3LcdMpBoard()
         : power_button_(POWER_BUTTON_GPIO, false, 3000),
           volume_up_button_(VOLUME_UP_BUTTON_GPIO, false, 3000),
-          volume_down_button_(VOLUME_DOWN_BUTTON_GPIO, false, 3000) {
+          // 单击音量减仍是调音量；按住约 300 ms 后才进入对讲。
+          volume_down_button_(VOLUME_DOWN_BUTTON_GPIO, false, 300) {
         InitializePowerHold();
         InitializePower();
         InitializeSpi();
@@ -304,11 +305,10 @@ private:
 
     void OnVolumePress(bool is_up) {
         auto& self_down = is_up ? vol_up_down_ : vol_down_down_;
-        auto& other_down = is_up ? vol_down_down_ : vol_up_down_;
         self_down = true;
         ESP_LOGI(TAG, "volume %s press (up=%d down=%d)", is_up ? "+" : "-", (int)vol_up_down_,
                  (int)vol_down_down_);
-        if (vol_up_down_ && vol_down_down_ && !combo_latched_) {
+        if (vol_up_down_ && vol_down_down_ && !combo_latched_ && !ptt_active_) {
             combo_latched_ = true;
             suppress_volume_until_us_ = esp_timer_get_time() + 800000;
             auto& app = Application::GetInstance();
@@ -316,7 +316,6 @@ private:
             app.SetAecMode(enable ? kAecOnServerSide : kAecOff);
             ESP_LOGI(TAG, "volume combo -> realtime/aec %s", enable ? "on" : "off");
         }
-        (void)other_down;
     }
 
     void OnVolumeRelease(bool is_up) {
@@ -329,35 +328,46 @@ private:
         }
     }
 
+    void OnVolumeDownLongPress() {
+        if (VolumeActionSuppressed() || ptt_active_) {
+            return;
+        }
+        auto& app = Application::GetInstance();
+        auto state = app.GetDeviceState();
+        if (state == kDeviceStateIdle || state == kDeviceStateSpeaking) {
+            ptt_active_ = true;
+            ESP_LOGI(TAG, "ptt down -> StartListening (state=%d)", (int)state);
+            app.StartListening();
+        }
+    }
+
+    void OnVolumeDownPressUp() {
+        OnVolumeRelease(false);
+        if (!ptt_active_) {
+            return;
+        }
+        ptt_active_ = false;
+        ESP_LOGI(TAG, "ptt up -> StopListening");
+        Application::GetInstance().StopListening();
+    }
+
     void InitializeButtons() {
-        // 对讲机测试模式：按住 GPIO9 手动监听，松开结束本轮并等待回答。
-        power_button_.OnPressDown([this]() {
-            auto& app = Application::GetInstance();
-            auto state = app.GetDeviceState();
-            if (state == kDeviceStateIdle || state == kDeviceStateSpeaking) {
-                ptt_active_ = true;
-                ESP_LOGI(TAG, "ptt down -> StartListening (state=%d)", (int)state);
-                app.StartListening();
-            }
-        });
-        power_button_.OnPressUp([this]() {
-            if (!ptt_active_) {
-                return;
-            }
-            ptt_active_ = false;
-            ESP_LOGI(TAG, "ptt up -> StopListening");
-            Application::GetInstance().StopListening();
-        });
         power_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
+                return;
             }
+            app.ToggleChatState();
+        });
+        power_button_.OnLongPress([]() {
+            ESP_LOGW(TAG, "power key long press, releasing power hold");
+            gpio_set_level(POWER_HOLD_GPIO, 0);
         });
         volume_up_button_.OnPressDown([this]() { OnVolumePress(true); });
         volume_up_button_.OnPressUp([this]() { OnVolumeRelease(true); });
         volume_down_button_.OnPressDown([this]() { OnVolumePress(false); });
-        volume_down_button_.OnPressUp([this]() { OnVolumeRelease(false); });
+        volume_down_button_.OnPressUp([this]() { OnVolumeDownPressUp(); });
         volume_up_button_.OnClick([this]() {
             if (!VolumeActionSuppressed()) {
                 AdjustVolume(VOLUME_STEP);
@@ -382,17 +392,7 @@ private:
             }
         });
         volume_down_button_.OnLongPress([this]() {
-            if (VolumeActionSuppressed()) {
-                return;
-            }
-            auto* codec = GetAudioCodec();
-            if (codec != nullptr) {
-                codec->SetOutputVolume(0);
-                if (display_ != nullptr) {
-                    display_->ShowVolumeHint(0);
-                }
-                ESP_LOGI(TAG, "volume -> 0 (long press -)");
-            }
+            OnVolumeDownLongPress();
         });
     }
 
